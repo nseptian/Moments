@@ -472,6 +472,7 @@ class DataSet:
   phaseSpaceData: ROOT.RDataFrame | None     # (accepted) phase-space data; None corresponds to perfect acceptance
   nmbGenEvents:   int                        # number of generated events
   polarization:   float | str | None = None  # photon-beam polarization; None = unpolarized photoproduction; polarized photoproduction: either polarization value or name of polarization variable
+  weightColumn:   str | None = None          # column name of event weights; if None, checks data for weightColumn, weightASBS, or eventWeight
 
 
 @dataclass(frozen = True)  # immutable
@@ -503,6 +504,7 @@ def readInputData(
   polarization:      float | str | None,  # photon-beam polarization; None = unpolarized photoproduction; polarized photoproduction: either polarization value or name of polarization column
   data:              ROOT.RDataFrame,
   flipSignOfWeights: bool = False,  # if set, weights of real-data event are sign-flipped
+  weightColumn:      str | None = None,  # column name with event weights; if None, checks for weightColumn, weightASBS, or eventWeight
 ) -> tuple[
   float | ROOT.std.vector["double"] | None,         # beam polarization
   ROOT.std.vector["double"],                        # theta values
@@ -544,10 +546,18 @@ def readInputData(
 
   # get event weights
   eventWeights: npt.NDArray[npt.Shape["nmbEvents"], npt.Float64] = np.empty(nmbEvents, dtype = np.float64)
-  if "eventWeight" in data.GetColumnNames():
-    print("Applying weights from 'eventWeight' column")
+  weightColToUse = None
+  if weightColumn is not None and weightColumn in data.GetColumnNames():
+    weightColToUse = weightColumn
+  elif "weightASBS" in data.GetColumnNames():
+    weightColToUse = "weightASBS"
+  elif "eventWeight" in data.GetColumnNames():
+    weightColToUse = "eventWeight"
+
+  if weightColToUse is not None:
+    print(f"Applying weights from '{weightColToUse}' column")
     #!NOTE! event weights must be normalized such that sum_i event_i = number of background-subtracted events (see Eq. (63))
-    eventWeights = data.AsNumpy(columns = ["eventWeight"])["eventWeight"]
+    eventWeights = data.AsNumpy(columns = [weightColToUse])[weightColToUse]
     assert eventWeights.shape == (nmbEvents, ), f"NumPy array with event weights does not have the correct shape. Expected ({nmbEvents}, ) but got {eventWeights.shape}"
     if flipSignOfWeights:
       print("Inverting sign of event weights")
@@ -676,6 +686,7 @@ class AcceptanceIntegralMatrix:
     beamPol, thetas, phis, Phis, eventWeights = readInputData(
       polarization = self.dataSet.polarization,
       data         = self.dataSet.phaseSpaceData,
+      weightColumn = getattr(self.dataSet, "weightColumn", None),
     )
     nmbAccEvents = thetas.size()
     # calculate basis-function values for measured moments; Eq. (175); defined in `cpp/basisFunctions.C`
@@ -1694,6 +1705,7 @@ class MomentCalculator:
       polarization      = dataSet.polarization,
       data              = dataSet.data,
       flipSignOfWeights = self.flipSignOfWeights,
+      weightColumn      = getattr(dataSet, "weightColumn", None),
     )
     nmbEvents = thetas.size()
     # calculate basis-function values and values of measured moments
@@ -1790,6 +1802,7 @@ class MomentCalculator:
         polarization      = momentCalculator.dataSet.polarization,
         data              = momentCalculator.dataSet.data,
         flipSignOfWeights = self.flipSignOfWeights,
+        weightColumn      = getattr(momentCalculator.dataSet, "weightColumn", None),
       )
       nmbEvents  = len(thetas)
       nmbMoments = len(momentCalculator.indicesPhys)
@@ -1823,6 +1836,7 @@ class MomentCalculator:
       beamPolAccPs, thetasAccPs, phisAccPs, PhisAccPs, eventWeightsAccPs = readInputData(
         polarization = momentCalculator.dataSet.polarization,
         data         = momentCalculator.dataSet.phaseSpaceData,
+        weightColumn = getattr(momentCalculator.dataSet, "weightColumn", None),
       )
       nmbEventsAccPs = len(thetasAccPs)
       self._phaseSpaceEfficiency = nmbEventsAccPs / momentCalculator.dataSet.nmbGenEvents  # efficiency averaged over phase space
