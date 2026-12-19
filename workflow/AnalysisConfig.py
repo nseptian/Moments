@@ -67,7 +67,7 @@ class BeamPolInfo:
 #TODO maybe using a function would be more flexible here
 BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period label> : {<beam-polarization label> : BeamPolInfo(...)}; `None` means unpolarized
   "merged" : {  # use for data merged across periods with different polarization values
-    "All" : BeamPolInfo(  # read polarization values for each event from the given column names
+    "ALL" : BeamPolInfo(  # read polarization values for each event from the given column names
       pol    = "beamPol",
       PhiLab = "beamPolPhiLabDeg",
     ),
@@ -89,11 +89,15 @@ BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period lab
       PhiLab = -45,
     ),
     "AMO"   : None,
-    "Unpol" : None,
+    "UNPOL" : None,
   },
   # Phase-I polarization values are obtained using Version 9 of `makePolVals` tool from https://halldweb.jlab.org/wiki-private/index.php/TPOL_Polarization
   # beam polarization angles in lab frame are taken from `Lab Phi` column of tables 2 to 6 in GlueX-doc-3977-v7
   "2017_01" : {  # Spring 2017 polarization magnitudes obtained by running `.x makePolVals.C(17, 1, 0, 75)` in ROOT shell
+    "ALL" : BeamPolInfo(  # read polarization values for each event from the given column names
+      pol    = "beamPol",
+      PhiLab = "beamPolPhiLabDeg",
+    ),
     "PARA_0" : BeamPolInfo(
       pol    = 0.3537,
       PhiLab = 1.8,
@@ -111,9 +115,13 @@ BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period lab
       PhiLab = -41.6,
     ),
     "AMO"   : None,
-    "Unpol" : None,
+    "UNPOL" : None,
   },
   "2018_01" : {  # Spring 2018 polarization magnitudes obtained by running `.x makePolVals.C(18, 1, 0, 75)` in ROOT shell
+    "ALL" : BeamPolInfo(  # read polarization values for each event from the given column names
+      pol    = "beamPol",
+      PhiLab = "beamPolPhiLabDeg",
+    ),
     "PARA_0" : BeamPolInfo(
       pol    = 0.3420,
       PhiLab = 4.1,
@@ -131,9 +139,13 @@ BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period lab
       PhiLab = -42.4,
     ),
     "AMO"   : None,
-    "Unpol" : None,
+    "UNPOL" : None,
   },
   "2018_08" : {  # Fall 2018 polarization magnitudes obtained by running `.x makePolVals.C(18, 2, 0, 75)` in ROOT shell
+    "ALL" : BeamPolInfo(  # read polarization values for each event from the given column names
+      pol    = "beamPol",
+      PhiLab = "beamPolPhiLabDeg",
+    ),
     "PARA_0" : BeamPolInfo(
       pol    = 0.3563,
       PhiLab = 3.3,
@@ -151,9 +163,13 @@ BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period lab
       PhiLab = -42.1,
     ),
     "AMO"   : None,
-    "Unpol" : None,
+    "UNPOL" : None,
   },
   "2019_11" : {  # Spring 2020 polarization magnitudes obtained by running `root makePolVals2020.C'(0)'` using version `V2`
+    "ALL" : BeamPolInfo(  # read polarization values for each event from the given column names
+      pol    = "beamPol",
+      PhiLab = "beamPolPhiLabDeg",
+    ),
     "PARA_0" : BeamPolInfo(
       pol    = 0.3525,
       PhiLab = 1.4,
@@ -171,9 +187,13 @@ BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period lab
       PhiLab = -42.2,
     ),
     "AMO"   : None,
-    "Unpol" : None,
+    "UNPOL" : None,
   },
   "2023_01" : {  # Spring 2023 polarization magnitudes obtained by running `root makePolVals2023.C'(0)'` using version `V1`
+    "ALL" : BeamPolInfo(  # read polarization values for each event from the given column names
+      pol    = "beamPol",
+      PhiLab = "beamPolPhiLabDeg",
+    ),
     "PARA_0" : BeamPolInfo(
       pol    = 0.3704,
       PhiLab = 1.8,
@@ -191,7 +211,7 @@ BEAM_POL_INFOS: dict[str, dict[str, BeamPolInfo | None]] = {  # <data-period lab
       PhiLab = -42.1,
     ),
     "AMO"   : None,
-    "Unpol" : None,
+    "UNPOL" : None,
   },
 }
 
@@ -215,7 +235,7 @@ class DataConfig:
   dataFilePath:   str         # file path of real data to analyze
   psAccFilePath:  str | None  # file path of accepted phase-space MC
   psGenFilePath:  str | None  # file path of generated phase-space MC
-  polarization:   float | str | None  # photon-beam polarization; None = unpolarized photoproduction; polarized photoproduction: either polarization value or name of polarization column  #TODO use BeamPolInfo
+  polarization:   float | str | None  # photon-beam polarization; None = unpolarized photoproduction; polarized photoproduction: either polarization value or name of polarization column  #TODO use BeamPolInfo  #TODO what about the polarization angle?
   maxL:           int | tuple[int, int]  # if int: maximum L of physical and measured moments; if tuple: (max L of physical moments, max L of measured moments)
   outFileDirPath: str  # base path of directory, into which all output of the moment calculation will be written
 
@@ -257,10 +277,12 @@ class DataConfig:
     self,
     dataType:             AnalysisConfig.DataType,
     treeName:             str,
-    additionalCuts:       Iterable[str]  = (),  # optional additional cuts to be applied to loaded data
-    additionalColumnDefs: dict[str, str] = {},  # additional columns to define
+    additionalCuts:       Iterable[str]         = (),    # optional additional cuts to be applied to loaded data
+    additionalColumnDefs: dict[str, str] | None = None,  # additional columns to define
   ) -> ROOT.RDataFrame | None:
     """Returns a ROOT RDataFrame for given data type, applies optional additional cuts, and defines optional additional columns"""
+    if additionalColumnDefs is None:
+      additionalColumnDefs = {}
     df = None
     if dataType == AnalysisConfig.DataType.REAL_DATA:
       print(f"Loading real data from tree '{treeName}' in file '{self.dataFilePath}'")
@@ -378,6 +400,7 @@ class AnalysisConfig:
       ),
     )
   )
+  #TODO add number of threads to use in moment calculation
 
   # data
   dataDirBasePath:     str                        = "./data/PiPi/unpolarized"  # base directory for data
@@ -388,8 +411,8 @@ class AnalysisConfig:
   tBinLabels:          tuple[str, ...]            = (  # labels of t bins to process
     "tbin_0.4_0.5",
   )
-  beamPolLabels:       tuple[str, ...]            = (  # labels of beam polarizations to process, e.g. "PARA_0"; use "AMO" or "Unpol" for unpolarized data  #TODO store list of BeamPolInfos and generate labels with a function
-    "Unpol",
+  beamPolLabels:       tuple[str, ...]            = (  # labels of beam polarizations to process, e.g. "PARA_0"; use "AMO" or "UNPOL" for unpolarized data  #TODO store list of BeamPolInfos and generate labels with a function
+    "UNPOL",
   )
   inputDataFormats:    dict[DataType, DataFormat] = field(default_factory = lambda: {  # input data formats for each data type
     AnalysisConfig.DataType.REAL_DATA             : AnalysisConfig.DataFormat.ALEX,
@@ -488,6 +511,31 @@ class AnalysisConfig:
     """Generates base path of directory with data in converted format"""
     return f"{self.dataDirBasePath}/{dataPeriod}/{tBinLabel}/{self.subsystem.pairLabel}"
 
+  @staticmethod
+  def _default_convertedFilePath(
+    cfg:          AnalysisConfig,
+    dataType:     AnalysisConfig.DataType,
+    dataPeriod:   str,
+    tBinLabel:    str,
+    beamPolLabel: str,
+  ) -> str | None:
+    """Default function that returns path of data file in converted format based on data type, data period, t bin label, and beam polarization label"""
+    # one input file for each data type
+    if dataType == AnalysisConfig.DataType.REAL_DATA:
+      return f"{cfg.convertedDataDirBasePath(dataPeriod, tBinLabel)}/data_flat_{beamPolLabel}.root"
+    elif dataType == AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE:
+      return f"{cfg.convertedDataDirBasePath(dataPeriod, tBinLabel)}/phaseSpace_acc_flat_{beamPolLabel}.root"
+    elif dataType == AnalysisConfig.DataType.GENERATED_PHASE_SPACE:
+      return f"{cfg.convertedDataDirBasePath(dataPeriod, tBinLabel)}/phaseSpace_gen_flat_{beamPolLabel}.root"
+    else:
+      raise ValueError(f"Unknown data type: {dataType}")
+
+  _convertedFilePath: Callable[[AnalysisConfig, AnalysisConfig.DataType, str, str, str], str | None] = field(
+        default_factory = lambda: AnalysisConfig._default_convertedFilePath,
+        repr            = False,
+        compare         = False,
+    )
+
   def convertedFilePath(
     self,
     dataType:     AnalysisConfig.DataType,
@@ -495,15 +543,8 @@ class AnalysisConfig:
     tBinLabel:    str,
     beamPolLabel: str,
   ) -> str | None:
-    """Generates path of data file in converted format based on data type, data period, t bin label, and beam polarization label"""
-    if dataType == AnalysisConfig.DataType.REAL_DATA:
-      return f"{self.convertedDataDirBasePath(dataPeriod, tBinLabel)}/data_flat_{beamPolLabel}.root"
-    elif dataType == AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE:
-      return f"{self.convertedDataDirBasePath(dataPeriod, tBinLabel)}/phaseSpace_acc_flat_{beamPolLabel}.root"
-    elif dataType == AnalysisConfig.DataType.GENERATED_PHASE_SPACE:
-      return f"{self.convertedDataDirBasePath(dataPeriod, tBinLabel)}/phaseSpace_gen_flat_{beamPolLabel}.root"
-    else:
-      raise ValueError(f"Unknown data type: {dataType}")
+    """Returns path of data file in converted format based on data type, data period, t bin label, and beam polarization label"""
+    return self._convertedFilePath(self, dataType, dataPeriod, tBinLabel, beamPolLabel)
 
   @property
   def outFileNamePrefix(self) -> str:
@@ -518,10 +559,8 @@ class AnalysisConfig:
     maxL:         int | tuple[int, int],
   ) -> DataConfig:
     """Returns a `DataConfig` object for data in converted format for a given data period, t bin label, and beam polarization label"""
-    dataFilePath = self.convertedFilePath(AnalysisConfig.DataType.REAL_DATA, dataPeriod, tBinLabel, beamPolLabel)
-    assert dataFilePath is not None
     return DataConfig(
-      dataFilePath       = dataFilePath,
+      dataFilePath       = self.convertedFilePath(AnalysisConfig.DataType.REAL_DATA, dataPeriod, tBinLabel, beamPolLabel) or "",
       psAccFilePath      = self.convertedFilePath(AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE,  dataPeriod, tBinLabel, beamPolLabel),
       psGenFilePath      = self.convertedFilePath(AnalysisConfig.DataType.GENERATED_PHASE_SPACE, dataPeriod, tBinLabel, beamPolLabel),
       polarization       = "beamPol" if BEAM_POL_INFOS[dataPeriod[:7]][beamPolLabel] is not None else None,  # if beam was polarized, converted data are expected to have `beamPol` column with polarization value
@@ -814,7 +853,7 @@ CFG_UNPOLARIZED_ETAPETA = AnalysisConfig(
     # "LOWT",
     "XSCUTS",
   ),
-  beamPolLabels      = ("Unpol", ),
+  beamPolLabels      = ("UNPOL", ),
   inputDataFormats   = {
     AnalysisConfig.DataType.REAL_DATA             : AnalysisConfig.DataFormat.FSROOT,
     AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE  : AnalysisConfig.DataFormat.FSROOT,

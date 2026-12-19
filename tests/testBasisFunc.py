@@ -7,6 +7,7 @@ import timeit
 
 import ROOT
 
+from moments import MomentCalculator
 from workflow import RootUtilities
 
 
@@ -46,14 +47,18 @@ if __name__ == "__main__":
       # https://cppyy.readthedocs.io/en/latest/numba.html
       # https://cppyy.readthedocs.io/en/latest/lowlevel.html#numpy-casts
       start = timeit.default_timer()
-      fcnResults = ROOT.f_basis(1, 3, 2, thetas, phis, Phis, 1.0)  # 15 sec for 1 thread, 2.1 sec for 8 threads
-      # fcnResults = ROOT.f_phys(1, 3, 2, thetas, phis, Phis, 1.0)  # 16 sec for 1 thread, 3.0 sec for 8 threads
+      # fcnResults = ROOT.f_basis(1, 3, 2, thetas, phis, Phis, 1.0)  # 15 sec for 1 thread, 2.1 sec for 8 threads
+      fcnResults = ROOT.f_phys(1, 3, 2, thetas, phis, Phis, 1.0)  # 16 sec for 1 thread, 3.0 sec for 8 threads
       stop = timeit.default_timer()
       time = stop - start
       print(f"!!! {ROOT.getNmbOpenMpThreads()} threads: total time = {str(time)} sec; total time * number of threads = {str(time * nmbThreads)} sec")
       start = timeit.default_timer()
       print(f"!!! {type(fcnResults)=}")
-      foo = np.asarray(fcnResults)  #TODO 0.05 sec for std::vector<double> but 6!!! sec for std::vector<complex<double>>
+      # foo = np.asarray(fcnResults)  # works well for std::vector<double>; but is extremely slow (minutes!) for std::vector<std::complex<double>>
+      foo = np.asarray(MomentCalculator.ComplexVectorNumPyView(fcnResults))  # works well for std::vector<std::complex<double>>, i.e. conversion time is negligible
       stop = timeit.default_timer()
       time = stop - start
       print(f"!!! needed {str(time)} sec for conversion to numpy array")
+      # for index, val in enumerate(foo):
+      #   if val.real != fcnResults[index].real or val.imag != fcnResults[index].imag:
+      #     print(f"Mismatch at index {index}: numpy view = {val}, original = {fcnResults[index]}")

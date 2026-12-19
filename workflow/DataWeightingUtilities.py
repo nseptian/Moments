@@ -29,6 +29,81 @@ from .RootUtilities import declareInCpp
 print = functools.partial(print, flush = True)
 
 
+CPP_CODE_RDF_RANDOM_NMB_GENERATOR = r"""
+#include <cassert>
+#include <iostream>
+#include <memory>
+#include <vector>
+
+#include "TRandom3.h"
+
+
+// Provides a random-number generator (RNG) that can be used in
+// multi-threaded mode of RDataFrame.  Although a seed can be defined,
+// the implementation does not guarantee reproducibility of the
+// random-number sequence across different runs.  If this is required,
+// the approach in https://root.cern/doc/master/df042__ThreadSafeRNG_8py.html
+// should be used.
+class rdfRng {
+
+private:
+
+	// implement thread safety by using one RNG per RDataFrame processing slot
+	inline static std::vector<std::unique_ptr<TRandom3>> rngs_;
+
+public:
+
+	// initializes one RNG for each RDataFrame processing slot
+	static
+	void
+	initialize(
+		const unsigned int seed     = 123456789,
+		std::size_t        nmbSlots = 0  // if 0 value from `ROOT::GetThreadPoolSize()` is used
+	)
+	{
+		if (nmbSlots == 0) {
+			nmbSlots = (ROOT::GetThreadPoolSize() > 0) ? ROOT::GetThreadPoolSize() : 1;  // use at least one slot if multi-threading is disabled
+		}
+		std::cout << "Initializing RDataFrame random-number generator with " << nmbSlots << " thread(s) and basis seed " << seed << std::endl;
+		rngs_.clear();
+		rngs_.reserve(nmbSlots);
+		for (std::size_t slot = 0; slot < nmbSlots; ++slot) {
+			rngs_.emplace_back(std::make_unique<TRandom3>(seed + slot));
+		}
+	}
+
+
+// generators for distributions using the thread-safe RNG
+// use in `Define("column", "rdfRng::<function>(rdfslot_, <distribution parameters>)")` expressions, when distribution parameters are constants
+// use in `DefineSlot("column", ROOT.rdfRng.<function>, (<distribution parameters>))` expressions, when distribution parameters are given by column names
+	static
+	double
+	uniform(
+		const std::size_t slot,
+		const double      min = 0.0,
+		const double      max = 1.0
+	)
+	{
+		assert(("Invalid slot index; Ensure `rdfRng` was initialized correctly", slot < rngs_.size()));
+		return rngs_[slot]->Uniform(min, max);
+	}
+
+	static
+	double
+	gaussian(
+		const std::size_t slot,
+		const double      mean,
+		const double      stdDev
+	)
+	{
+		assert(("Invalid slot index; Ensure `rdfRng` was initialized correctly", slot < rngs_.size()));
+		return rngs_[slot]->Gaus(mean, stdDev);
+	}
+
+};
+"""
+
+
 def reweightData(
   dataToWeight: ROOT.RDataFrame,  # data to reweight
   treeName:     str,              # name of TTree holding the data
@@ -63,7 +138,9 @@ def reweightData(
   declareInCpp(weightsHist = weightsHist)  # use Python TH1D object in C++  #TODO this can only be called once; otherwise this call crashes in ROOT
   dataToWeight = (
     dataToWeight.Define("reweightingWeight", f"(Double32_t)PyVars::weightsHist.GetBinContent(PyVars::weightsHist.FindBin({variableName}))")
-                .Define("reweightingRndNmb",  "(Double32_t)gRandom->Rndm()")  # random number uniformly distributed in [0, 1]
+                .Define("reweightingRndNmb",  "(Double32_t)rdfRng::uniform(rdfslot_)")  # random number uniformly distributed in [0, 1]
+                # add no-op filter that just prints a log message when event loop is running
+                .Filter('if (rdfentry_ == 0) { cout << "Running event weight-calculation loop in `reweightData()`" << endl; } return true;')
   )
   tmpFilePath = tempfile.mktemp(dir = "./", prefix = "unweighted.", suffix = ".root")
   dataToWeight.Snapshot(treeName, tmpFilePath)  # write unweighted data to temporary file to ensure that random column is filled only once
@@ -75,6 +152,8 @@ def reweightData(
   # apply weights by accepting each event with probability reweightingWeight / maxWeight
   reweightedData = (
     dataToWeight.Define("acceptEventReweight", f"(bool)(reweightingRndNmb < (reweightingWeight / {maxWeight}))")
+                # add no-op filter that just prints a log message when event loop is running
+                .Filter('if (rdfentry_ == 0) { cout << "Running event rejection-sampling loop in `reweightData()`" << endl; } return true;')
                 .Filter("acceptEventReweight == true")
   )
   nmbWeightedEvents = reweightedData.Count().GetValue()
@@ -148,7 +227,7 @@ def reweightKinDistribution(
 
 def loadDataToWeight(
   inputDataDef:     tuple[str, str, AnalysisConfig.DataFormat] | int,
-    # if `tuple`: a tuple (<file path>, <tree name>, <data format>) is expected
+    # if `tuple`: a tuple (<file path>, <tree name>, <data format>) is expected  #TODO use dataclass
     # if `int`: phase-space distribution in angles is generated with given number of events
   cfg:              AnalysisConfig,
   massBinning:      HistAxisBinning,  # mass binning used for weighting
@@ -157,33 +236,29 @@ def loadDataToWeight(
   limitNmbEventsTo: int | None         = None,  # if `int`, limits number of events to read from tree
 ) -> tuple[ROOT.RDataFrame, int, list[str]]:
   """Loads data specified by `inputDataDef` and returns them as RDataFrame and the number of input events."""
-  dataToWeight = None
   if (isinstance(inputDataDef, tuple) and (len(inputDataDef) == 3)
       and isinstance(inputDataDef[0], str) and isinstance(inputDataDef[1], str) and isinstance(inputDataDef[2], AnalysisConfig.DataFormat)):
     filePath   = inputDataDef[0]
     treeName   = inputDataDef[1]
     dataFormat = inputDataDef[2]
     dataToWeight = ROOT.RDataFrame(treeName, filePath)
-    assert dataToWeight is not None, f"Could not load data defined by '{inputDataDef}'"
     if limitNmbEventsTo is not None:
       print(f"Limiting total number of input events (before binning) to {limitNmbEventsTo}")
       dataToWeight = dataToWeight.Range(0, limitNmbEventsTo)  # works only in single-thread mode
     originalColumns = list(dataToWeight.GetColumnNames())
-    if isinstance(inputDataDef, tuple):
+    if not dataFormat == AnalysisConfig.DataFormat.FLAT:
       # define columns needed to calculate intensity
-      assert beamPolInfo is not None, "Beam polarization information must be provided when loading raw data from file"
-      if not dataFormat == AnalysisConfig.DataFormat.FLAT:
-        lvs = lorentzVectors(dataFormat = dataFormat)
-        dataToWeight = defineDataFrameColumns(
-          df          = dataToWeight,
-          lvTarget    = lvs["target"],
-          lvBeam      = lvs["beam"],
-          lvRecoil    = lvs[cfg.subsystem.lvRecoilLabel],
-          lvA         = lvs[cfg.subsystem.lvALabel],
-          lvB         = lvs[cfg.subsystem.lvBLabel],
-          beamPolInfo = beamPolInfo,
-          frame       = cfg.frame,
-        )
+      lvs = lorentzVectors(dataFormat = dataFormat)
+      dataToWeight = defineDataFrameColumns(
+        df          = dataToWeight,
+        lvTarget    = lvs["target"],
+        lvBeam      = lvs["beam"],
+        lvRecoil    = lvs[cfg.subsystem.lvRecoilLabel],
+        lvA         = lvs[cfg.subsystem.lvALabel],
+        lvB         = lvs[cfg.subsystem.lvBLabel],
+        beamPolInfo = beamPolInfo,
+        frame       = cfg.frame,
+      )
     kinematicBinFilter: str = massBinning.binFilter(massBinIndex)
     dataToWeight = dataToWeight.Filter(kinematicBinFilter)
     nmbInputEvents = dataToWeight.Count().GetValue()
@@ -193,24 +268,22 @@ def loadDataToWeight(
     nmbGenPsEvents = inputDataDef
     print(f"Generating phase-space distribution with {nmbGenPsEvents} events")
     kinematicBinRange: tuple[float, float] = massBinning.binValueRange(massBinIndex)
-    dataToWeight = (
+    dataToWeight = (  # assumes that `rdfRng` has been initialized by calling code
       ROOT.RDataFrame(nmbGenPsEvents)
-          .Define("cosTheta", "(Double32_t)gRandom->Uniform(-1, +1)")
+          .Define("cosTheta", "(Double32_t)rdfRng::uniform(rdfslot_, -1, +1)")
           .Define("theta",    "(Double32_t)std::acos(cosTheta)")
-          .Define("phiDeg",   "(Double32_t)gRandom->Uniform(-180, +180)")
+          .Define("phiDeg",   "(Double32_t)rdfRng::uniform(rdfslot_, -180, +180)")
           .Define("phi",      "(Double32_t)(phiDeg * TMath::DegToRad())")
-          .Define("mass",    f"(Double32_t)gRandom->Uniform({kinematicBinRange[0]}, {kinematicBinRange[1]})")
+          .Define("mass",    f"(Double32_t)rdfRng::uniform(rdfslot_, {kinematicBinRange[0]}, {kinematicBinRange[1]})")
           # add no-op filter that just prints a log message when event loop is running
-          .Filter('if (rdfentry_ == 0) { cout << "Running event loop in `loadInputData()`" << endl; } return true;')
+          .Filter('if (rdfentry_ == 0) { cout << "Running phase-space event generation loop in `loadInputData()`" << endl; } return true;')
     )
     if beamPolInfo is not None:
       # polarized case: add Phi and polarization columns
       dataToWeight = (
-        dataToWeight.Define("PhiDeg", "(Double32_t)gRandom->Uniform(-180, +180)")
+        dataToWeight.Define("PhiDeg", "(Double32_t)rdfRng::uniform(rdfslot_, -180, +180)")
                     .Define("Phi",    "(Double32_t)(PhiDeg * TMath::DegToRad())")
       )
-      dataToWeight = dataToWeight.Define("beamPol", f"(Double32_t){beamPolInfo.pol}")
-    #TODO is a snapshot necessary here to fill random columns only once?
     return dataToWeight, nmbGenPsEvents, list(dataToWeight.GetColumnNames())
   else:
     raise ValueError(f"Invalid {inputDataDef=}")
@@ -230,7 +303,7 @@ def weightDataWithIntensityFormula(
   limitNmbEventsTo:     int | None         = None,       # if `int`, limits number of events to read from tree
 ) -> ROOT.RDataFrame:
   """Weights input data specified by `inputDataDef` and `massBinIndex` with given intensity formula and writes data to `weightedDataFilePath`"""
-  ROOT.gRandom.SetSeed(seed)
+  ROOT.rdfRng.initialize(seed)  #TODO is this needed?
   # load input data
   dataToWeight, nmbInputEvents, originalColumns = loadDataToWeight(
     inputDataDef     = inputDataDef,
@@ -243,8 +316,10 @@ def weightDataWithIntensityFormula(
   print(f"Calculating event weights using formula\n{intensityFormula}")
   # add columns for intensity weight and random number in [0, 1]
   dataToWeight = (
-    dataToWeight.Define("intensityWeight",      f"(Double32_t){intensityFormula}")  # intensity weight for each event
-                .Define("intensityWeightRndNmb", "(Double32_t)gRandom->Rndm()")     # random number in [0, 1] for each event
+    dataToWeight.Define("intensityWeight",      f"(Double32_t){intensityFormula}")         # intensity weight for each event
+                .Define("intensityWeightRndNmb", "(Double32_t)rdfRng::uniform(rdfslot_)")  # random number in [0, 1] for each event
+                # add no-op filter that just prints a log message when event loop is running
+                .Filter('if (rdfentry_ == 0) { cout << "Running event weight-calculation loop in `weightDataWithIntensityFormula()`" << endl; } return true;')
   )
   # write unweighted data to file and read data back to ensure that random columns are filled only once
   tmpFilePath = f"{weightedDataFilePath}.tmp"
@@ -262,6 +337,8 @@ def weightDataWithIntensityFormula(
   # apply weights by accepting each event with probability intensityWeight / maxIntensityWeight
   weightedData = (
     dataToWeight.Define("acceptEventIntensityWeight", f"(bool)(intensityWeightRndNmb < (intensityWeight / {maxIntensityWeight}))")
+                # add no-op filter that just prints a log message when event loop is running
+                .Filter('if (rdfentry_ == 0) { cout << "Running event rejection-sampling loop in `weightDataWithIntensityFormula()`" << endl; } return true;')
                 .Filter("acceptEventIntensityWeight == true")
   )
   nmbWeightedEvents = weightedData.Count().GetValue()

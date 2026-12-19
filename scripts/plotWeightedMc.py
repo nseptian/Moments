@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
+"""
+This module overlays weighted accepted phase-space MC data generated
+by the function in `weightDataWithMoments.py` with real data for
+comparison.
+
+Usage: Run this module as a script to generate the output files.
+"""
 
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import (
   dataclass,
@@ -111,15 +119,15 @@ def makePlots(
       histNameSuffix = f"{pairLabel}_{label}"  # i.e. "_RealData" or "_WeightedMc"
       histDefs += [
         # 1D histograms
-        HistogramDefinition(f"mass{histNameSuffix}",        f";m_{{{pairTLatex}}} [GeV];"            + yAxisLabel, (massBinning,                     ), (f"mass{pairLabel}",       )),
-        HistogramDefinition(f"minusT{histNameSuffix}",      f";#minus t_{{{pairTLatex}}} [GeV^{2}];" + yAxisLabel, ((nmbBinsOther,   0,       1   ), ), (f"minusT{pairLabel}",     )),
-        HistogramDefinition(f"cosThetaHF{histNameSuffix}",  ";cos#theta_{HF};"                       + yAxisLabel, ((nmbBinsOther,  -1,      +1   ), ), (f"cosThetaHF{pairLabel}", )),
-        HistogramDefinition(f"phiHF{pairLabel}Deg_{label}", ";#phi_{HF} [deg];"                      + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"phiHF{pairLabel}Deg",   )),
-        HistogramDefinition(f"cosThetaGJ{histNameSuffix}",  ";cos#theta_{GJ};"                       + yAxisLabel, ((nmbBinsOther,  -1,      +1   ), ), (f"cosThetaGJ{pairLabel}", )),
-        HistogramDefinition(f"phiGJ{pairLabel}Deg_{label}", ";#phi_{GJ} [deg];"                      + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"phiGJ{pairLabel}Deg",   )),
-        HistogramDefinition(f"Phi{pairLabel}Deg_{label}",   ";#Phi [deg];"                           + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"Phi{pairLabel}Deg",     )),
-        HistogramDefinition(f"PsiHF{pairLabel}Deg_{label}", ";#Psi = (#Phi#minus#phi_{HF}) [deg];"   + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"PsiHF{pairLabel}Deg",   )),
-        HistogramDefinition(f"PsiGJ{pairLabel}Deg_{label}", ";#Psi = (#Phi#minus#phi_{GJ}) [deg];"   + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"PsiGJ{pairLabel}Deg",   )),
+        HistogramDefinition(f"mass{histNameSuffix}",        f";m_{{{pairTLatex}}} [GeV];"              + yAxisLabel, (massBinning,                     ), (f"mass{pairLabel}",       )),
+        HistogramDefinition(f"minusT{histNameSuffix}",      f";#minus t_{{{pairTLatex}}} [GeV^{{2}}];" + yAxisLabel, ((nmbBinsOther,   0,       1   ), ), (f"minusT{pairLabel}",     )),
+        HistogramDefinition(f"cosThetaHF{histNameSuffix}",  ";cos#theta_{HF};"                         + yAxisLabel, ((nmbBinsOther,  -1,      +1   ), ), (f"cosThetaHF{pairLabel}", )),
+        HistogramDefinition(f"phiHF{pairLabel}Deg_{label}", ";#phi_{HF} [deg];"                        + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"phiHF{pairLabel}Deg",   )),
+        HistogramDefinition(f"cosThetaGJ{histNameSuffix}",  ";cos#theta_{GJ};"                         + yAxisLabel, ((nmbBinsOther,  -1,      +1   ), ), (f"cosThetaGJ{pairLabel}", )),
+        HistogramDefinition(f"phiGJ{pairLabel}Deg_{label}", ";#phi_{GJ} [deg];"                        + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"phiGJ{pairLabel}Deg",   )),
+        HistogramDefinition(f"Phi{pairLabel}Deg_{label}",   ";#Phi [deg];"                             + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"Phi{pairLabel}Deg",     )),
+        HistogramDefinition(f"PsiHF{pairLabel}Deg_{label}", ";#Psi = (#Phi#minus#phi_{HF}) [deg];"     + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"PsiHF{pairLabel}Deg",   )),
+        HistogramDefinition(f"PsiGJ{pairLabel}Deg_{label}", ";#Psi = (#Phi#minus#phi_{GJ}) [deg];"     + yAxisLabel, ((nmbBinsAzim, -180,    +180   ), ), (f"PsiGJ{pairLabel}Deg",   )),
         # 2D histograms
         HistogramDefinition(f"cosThetaHF{pairLabel}VsMass{histNameSuffix}",      f";m_{{{pairTLatex}}} [GeV];cos#theta_{{HF}}",          (massBinning,                     (nmbBinsOther // 2,   -1,   +1)), (f"mass{pairLabel}",       f"cosThetaHF{pairLabel}")),
         HistogramDefinition(f"phiHF{pairLabel}DegVsMass{histNameSuffix}",        f";m_{{{pairTLatex}}} [GeV];#phi_{{HF}} [deg]",         (massBinning,                     (nmbBinsAzim  // 2, -180, +180)), (f"mass{pairLabel}",       f"phiHF{pairLabel}Deg"  )),
@@ -285,50 +293,24 @@ def makePlots(
         raise RuntimeError(f"Unsupported histogram type '{histRealData.ClassName()}'")
 
 
-if __name__ == "__main__":
-  Utilities.printGitInfo()
-  timer = Utilities.Timer()
-  timer.start("Total execution time")
-  ROOT.gROOT.SetBatch(True)
-  ROOT.EnableImplicitMT()
-  setupPlotStyle()
-
-  # declare C++ functions
-  ROOT.gInterpreter.Declare(CPP_CODE_FIX_AZIMUTHAL_ANGLE_RANGE)
-  ROOT.gInterpreter.Declare(CPP_CODE_MANDELSTAM_T)
-  ROOT.gInterpreter.Declare(CPP_CODE_MASSPAIR)
-  ROOT.gInterpreter.Declare(CPP_CODE_TWO_BODY_ANGLES)
-
-
-  cfg = deepcopy(CFG_POLARIZED_PIPI)
-  # massBinning = None
-  massBinning = deepcopy(cfg.massBinning)  # same binning as for moment values
-  # massBinning = HistAxisBinning(nmbBins = 50, minVal = 0.28, maxVal = 2.28)
-  additionalColumnDefs = {
-    "realData"   : {},  # no additional columns to define for real data
-    "weightedMc" : {},  # no additional columns to define for weighted MC
-  }
-  additionalFilterDefs = []
-  # additionalFilterDefs = ["(0.60 < massPiPi and massPiPi < 0.88)"]
-  nmbBinsAzim  = 72   # number of bins for azimuthal variables
-  nmbBinsOther = 100  # number of bins for other variables
-
-  # cfg = deepcopy(CFG_POLARIZED_ETAPI0)
-  # BEAM_POL_INFOS["merged"]["All"].pol    = "Pol"
-  # BEAM_POL_INFOS["merged"]["All"].PhiLab = "BeamAngle"
-  # massBinning  = HistAxisBinning(nmbBins = 17, minVal = 1.04, maxVal = 1.72)
-  # additionalColumnDefs = {
-  #   "realData"   : {"eventWeight" : "weightASBS"},  # use this column as event weights for real data
-  #   "weightedMc" : {},                              # no additional columns to define for weighted MC
-  # }
-  # additionalFilterDefs = [f"(({massBinning.minVal} < mass{cfg.subsystem.pairLabel}) && (mass{cfg.subsystem.pairLabel} < {massBinning.maxVal}))"]
-  # nmbBinsAzim  = 36  # number of bins for azimuthal variables
-  # nmbBinsOther = 50  # number of bins for other variables
-
-  # useIntensityTerms = MomentResult.IntensityTermsType.ALL
-  useIntensityTerms = MomentResult.IntensityTermsType.PARITY_CONSERVING
-  # useIntensityTerms = MomentResult.IntensityTermsType.PARITY_VIOLATING
-
+def plotWeightedMc(
+  cfg:                       AnalysisConfig,
+  useIntensityTerms:         MomentResult.IntensityTermsType,          # type of intensity terms used for intensity weights
+  massBinning:               HistAxisBinning,                          # binning for subsystem mass axis
+  weightedDataDirPathSuffix: str = "",                                 # suffix to append to the weighted data directory path
+  nmbBinsAzim:               int                              = 72,    # number of bins for azimuthal variables
+  nmbBinsOther:              int                              = 100,   # number of bins for other variables
+  additionalColumnDefs:      dict[str, dict[str, str]] | None = None,  # additional columns to define
+  additionalFilterDefs:      Iterable[str]                    = (),    # additional filter conditions to apply
+) -> None:
+  if additionalColumnDefs is None:
+    additionalColumnDefs = {
+      "realData"   : {},  # no additional columns to define for real data
+      "weightedMc" : {},  # no additional columns to define for weighted MC
+    }
+  """Overlays weighted accepted phase-space MC data generated by the
+  function in `weightDataWithMoments.py` with real data for
+  comparison"""
   print(f"Using analysis configuration:\n{cfg}")
   print(f"Generating weighted MC plots for subsystem '{cfg.subsystem}':")
   for dataPeriod in cfg.dataPeriods:
@@ -342,8 +324,8 @@ if __name__ == "__main__":
         for maxL in cfg.maxLs:
           print(f"Generating plots for L_max = {maxL}:")
           #TODO move these paths to `AnalysisConfig`?
-          weightedDataDirPath  = f"{cfg.convertedDataDirBasePath(dataPeriod, tBinLabel)}/weightedMc.maxL_{maxL}/{beamPolLabel}"
-          weightedDataFilePath = f"{weightedDataDirPath}/phaseSpace_acc_weighted_input_{useIntensityTerms.value}_reweighted.root"
+          weightedDataDirPath  = f"{cfg.convertedDataDirBasePath(dataPeriod, tBinLabel)}/weightedMc.maxL_{maxL}{weightedDataDirPathSuffix}/{beamPolLabel}"
+          weightedDataFilePath = f"{weightedDataDirPath}/weighted_mc_ACCEPTED_PHASE_SPACE_{useIntensityTerms.value}_input_reweighted.root"
           print(f"Loading input data of type '{AnalysisConfig.DataType.REAL_DATA}' from '{inputFilePath}'")
           print(f"Loading weighted-MC data from '{weightedDataFilePath}'")
           dataToOverlay = DataToOverlay(
@@ -389,3 +371,59 @@ if __name__ == "__main__":
                 nmbBinsOther      = nmbBinsOther,
                 massBinning       = massBinning.astuple,
               )
+
+
+if __name__ == "__main__":
+  timer = Utilities.Timer()
+  timer.start("Total execution time")
+  Utilities.printGitInfo()
+  ROOT.gROOT.SetBatch(True)
+  ROOT.EnableImplicitMT()
+  setupPlotStyle()
+
+  # declare C++ functions
+  ROOT.gInterpreter.Declare(CPP_CODE_FIX_AZIMUTHAL_ANGLE_RANGE)
+  ROOT.gInterpreter.Declare(CPP_CODE_MANDELSTAM_T)
+  ROOT.gInterpreter.Declare(CPP_CODE_MASSPAIR)
+  ROOT.gInterpreter.Declare(CPP_CODE_TWO_BODY_ANGLES)
+
+
+  cfg = deepcopy(CFG_POLARIZED_PIPI)
+  # massBinning = None
+  massBinning = deepcopy(cfg.massBinning)  # same binning as for moment values
+  # massBinning = HistAxisBinning(nmbBins = 50, minVal = 0.28, maxVal = 2.28)
+  additionalColumnDefs = {
+    "realData"   : {},  # no additional columns to define for real data
+    "weightedMc" : {},  # no additional columns to define for weighted MC
+  }
+  additionalFilterDefs = []
+  # additionalFilterDefs = ["(0.60 < massPiPi and massPiPi < 0.88)"]
+  nmbBinsAzim  = 72   # number of bins for azimuthal variables
+  nmbBinsOther = 100  # number of bins for other variables
+
+  # cfg = deepcopy(CFG_POLARIZED_ETAPI0)
+  # BEAM_POL_INFOS["merged"]["All"].pol    = "Pol"
+  # BEAM_POL_INFOS["merged"]["All"].PhiLab = "BeamAngle"
+  # massBinning  = HistAxisBinning(nmbBins = 17, minVal = 1.04, maxVal = 1.72)
+  # additionalColumnDefs = {
+  #   "realData"   : {"eventWeight" : "weightASBS"},  # use this column as event weights for real data
+  #   "weightedMc" : {},                              # no additional columns to define for weighted MC
+  # }
+  # additionalFilterDefs = [f"(({massBinning.minVal} < mass{cfg.subsystem.pairLabel}) && (mass{cfg.subsystem.pairLabel} < {massBinning.maxVal}))"]
+  # nmbBinsAzim  = 36  # number of bins for azimuthal variables
+  # nmbBinsOther = 50  # number of bins for other variables
+
+  # useIntensityTerms = MomentResult.IntensityTermsType.ALL
+  useIntensityTerms = MomentResult.IntensityTermsType.PARITY_CONSERVING
+  # useIntensityTerms = MomentResult.IntensityTermsType.PARITY_VIOLATING
+
+  plotWeightedMc(
+    cfg                       = cfg,
+    useIntensityTerms         = useIntensityTerms,
+    massBinning               = massBinning,
+    weightedDataDirPathSuffix = "_shifted",
+    nmbBinsAzim               = nmbBinsAzim,
+    nmbBinsOther              = nmbBinsOther,
+    additionalColumnDefs      = additionalColumnDefs,
+    additionalFilterDefs      = additionalFilterDefs,
+  )

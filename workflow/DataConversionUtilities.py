@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import (
+  Iterable,
+  Sequence,
+)
 import functools
 import numpy as np
 import os
@@ -68,7 +71,7 @@ def getDataFrameWithCorrectEventWeights(
 
 
 # C++ function to calculate invariant mass of a pair of particles
-CPP_CODE_MASSPAIR = """
+CPP_CODE_MASSPAIR = r"""
 double
 massPair(
 	const double Px1, const double Py1, const double Pz1, const double E1,  // 4-momentum of particle 1 [GeV]
@@ -81,7 +84,7 @@ massPair(
 """
 
 # C++ function to calculate Mandelstam t = (p1 - p2)^2
-CPP_CODE_MANDELSTAM_T = """
+CPP_CODE_MANDELSTAM_T = r"""
 double
 mandelstamT(
 	const double Px1, const double Py1, const double Pz1, const double E1,  // 4-momentum of particle 1 [GeV]
@@ -94,7 +97,7 @@ mandelstamT(
 """
 
 # C++ function to limit range of azimuthal angle to [-pi, +pi]
-CPP_CODE_FIX_AZIMUTHAL_ANGLE_RANGE = """
+CPP_CODE_FIX_AZIMUTHAL_ANGLE_RANGE = r"""
 double
 fixAzimuthalAngleRange(double angle)  // [rad]
 {
@@ -110,7 +113,7 @@ fixAzimuthalAngleRange(double angle)  // [rad]
 """
 
 # C++ function to calculate angles and beam polarization angle for moment analysis
-CPP_CODE_TWO_BODY_ANGLES = """
+CPP_CODE_TWO_BODY_ANGLES = r"""
 // calculates helicity or Gottfried-Jackson angles (theta, phi)
 // and azimuthal angle Phi between photon polarization and production plane in lab frame
 // for reaction beam + target -> resonance + recoil with resonance -> A + B
@@ -165,7 +168,7 @@ twoBodyAngles(
 """
 
 # C++ function to calculate radial distance of particle track at FDC position assuming straight tracks
-CPP_CODE_TRACKDISTFDC = """
+CPP_CODE_TRACKDISTFDC = r"""
 // Code used by Naomi to cut out events with very forward-going track
 // see https://halldweb.jlab.org/doc-private/DocDB/ShowDocument?docid=6180
 //     https://halldweb.jlab.org/wiki-private/index.php/Tracking-9-7-2023
@@ -238,12 +241,14 @@ def defineDataFrameColumns(
   lvB:                  str,  # function-argument list with Lorentz-vector components of daughter B
   beamPolInfo:          BeamPolInfo | None          = None,  # photon beam polarization
   frame:                AnalysisConfig.CoordSysType = AnalysisConfig.CoordSysType.HF,  # reference frame for angle definitions
-  additionalColumnDefs: dict[str, str]              = {},  # additional columns to define
-  additionalFilterDefs: list[str]                   = [],  # additional filter conditions to apply
-  colNameSuffix:        str                         = "",  # suffix appended to column names
+  additionalColumnDefs: dict[str, str] | None       = None,   # additional columns to define
+  additionalFilterDefs: Iterable[str]               = (),     # additional filter conditions to apply
+  colNameSuffix:        str                         = "",     # suffix appended to column names
   defineFSROOTAngles:   bool                        = False,  # if True, define additional columns with angles calculated using FSROOT
 ) -> ROOT.RDataFrame:
   """Defines columns for (A, B) pair mass, squared four-momentum transferred from beam to recoil, and angles (cos(theta), phi) of particle A in X rest frame for reaction beam + target -> X + recoil with X -> A + B using the given Lorentz-vector components"""
+  if additionalColumnDefs is None:
+    additionalColumnDefs = {}
   print(f"Defining angles in '{frame}' frame using '{lvA}' as analyzer and '{lvRecoil}' as recoil")
   angColNameSuffix = frame.name + colNameSuffix if colNameSuffix else ""  # column name suffixes are only used for plotting
   coordSysTypeStr = None
@@ -305,8 +310,8 @@ def defineColumnsForPlots(
   inputDataFormat:      AnalysisConfig.DataFormat,
   subsystem:            SubsystemInfo,
   beamPolInfo:          BeamPolInfo | None,
-  additionalColumnDefs: dict[str, str] = {},  # additional columns to define
-  additionalFilterDefs: list[str]      = [],  # additional filter conditions to apply
+  additionalColumnDefs: dict[str, str] | None = None,  # additional columns to define
+  additionalFilterDefs: Iterable[str]         = (),    # additional filter conditions to apply
 ) -> ROOT.RDataFrame:
   """Defines RDataFrame columns for kinematic plots"""
   lvs = lorentzVectors(dataFormat = inputDataFormat)

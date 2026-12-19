@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
-This module plots the results of the moment analysis of unpolarized
-and polarized pi+ pi- photoproduction data. The moment values are read
-from files produced by the script `calculateMoments.py` that
-calculates the moments.
+This module plots the results of the moment analysis. The moment
+values are read from files produced by the function defined in
+`calculateMoments.py` that calculates the moments.
 
 Usage: Run this module as a script to generate the output files.
 """
@@ -58,8 +57,8 @@ from workflow.PlottingUtilities import (
   MomentValueAndTruth,
   plotAngularDistr,
   plotComplexMatrix,
-  plotMoments,
   plotMoments1D,
+  plotMomentsKinVar,
   plotMomentsBootstrapDiffInBin,
   plotMomentsBootstrapDistributions1D,
   plotMomentsBootstrapDistributions2D,
@@ -148,11 +147,12 @@ def readMomentResultsJpac(
     binVarMass:    KinematicBinningVariable,  # binning variable for mass bins
     tBinLabel:     str = "t=0.40-0.50",
     dataDirPath:   str = "./data/PiPi/unpolarized/2406.08016",
+    nmbQnDigits:   int = 1,  # number of digits for quantum numbers in JPAC file names
 ) -> MomentResultsKinematicBinning:
   """Reads the moments values from the JPAC fit to the CLAS data in range 3.6 < E_gamma < 3.8 GeV as published in Figs. 6, 7, 13--16 in arXiv:2406.08016"""
   momentDfs: dict[QnMomentIndex, pd.DataFrame] = {}  # key: moment quantum numbers, value: Pandas dataframe with moment values in mass bins
   for qnMomentIndex in momentIndices.qnIndices:
-    dataFilePath = f"{dataDirPath}/Y{qnMomentIndex.L}{qnMomentIndex.M}{tBinLabel}.dat"
+    dataFilePath = f"{dataDirPath}/Y{qnMomentIndex.L:0{nmbQnDigits}d}{qnMomentIndex.M:0{nmbQnDigits}d}{tBinLabel}.dat"
     print(f"Reading JPAC values for moment {qnMomentIndex.label} from file '{dataFilePath}'")
     try:
       momentDf = pd.read_csv(
@@ -205,7 +205,7 @@ class ComparisonMomentsType(Enum):
 def makeAllPlots(
   cfg:                         AnalysisConfig,
   dataCfg:                     DataConfig,
-  timer:                       Utilities.Timer = Utilities.Timer(),
+  timer:                       Utilities.Timer,
   scaleFactorPhysicalMoments:  float           = 1.0,    # optional scale factor for physical moments; can be used to convert number of events to cross section
   compareTo:                   ComparisonMomentsType | tuple[str, str] | None = None,
   # if `ComparisonMomentsType`, comparison moments are read from predefined sources
@@ -223,15 +223,15 @@ def makeAllPlots(
   momentResultsFileBaseName = f"{dataCfg.outFileDirPath}/{cfg.outFileNamePrefix}_moments"
   momentResultsMeas = None
   if os.path.exists(f"{momentResultsFileBaseName}_meas.pkl"):
-    print(f"Reading measured moments from file '{momentResultsFileBaseName}_meas.pkl'")
+    print(f"Reading measured moments")
     momentResultsMeas = MomentResultsKinematicBinning.loadPickle(f"{momentResultsFileBaseName}_meas.pkl")
-  print(f"Reading physical moments from file '{momentResultsFileBaseName}_phys.pkl'")
+  print(f"Reading physical moments")
   momentResultsPhys = MomentResultsKinematicBinning.loadPickle(f"{momentResultsFileBaseName}_phys.pkl")
   momentResultsPhys.scaleBy(scaleFactorPhysicalMoments)  # apply optional scale factor to physical moments
   if compareTo == ComparisonMomentsType.PWA:
-    print(f"Reading PWA moments from file '{momentResultsFileBaseName}_pwa_SPD.pkl'")
+    print(f"Reading PWA moments")
   elif isinstance(compareTo, tuple):
-    print(f"Reading comparison moments from file '{compareTo[0]}'")
+    print(f"Reading comparison moments")
   momentResultsCompare, momentResultsCompareLabel, momentResultsCompareColor = (
     (
       MomentResultsKinematicBinning.loadPickle(f"{momentResultsFileBaseName}_pwa_SPD.pkl"),
@@ -414,7 +414,7 @@ def makeAllPlots(
             histTitle = "",
           )
           histPwaTotalIntensity.SetLineColor(ROOT.kGreen + 2)
-        chi2ValuesForMoments[qnIndex] = plotMoments1D(
+        chi2ValuesForMoments[qnIndex] = plotMomentsKinVar(
           momentResults     = momentResultsPhys,
           qnIndex           = qnIndex,
           binning           = cfg.massBinning,
@@ -445,7 +445,7 @@ def makeAllPlots(
           # },
         )
         if cfg.plotMeasuredMoments and momentResultsMeas is not None:
-          plotMoments1D(
+          plotMomentsKinVar(
             momentResults     = momentResultsMeas,
             qnIndex           = qnIndex,
             binning           = cfg.massBinning,
@@ -477,7 +477,7 @@ def makeAllPlots(
           histChi2.SetLineColor(ROOT.kBlue + 1)
           histChi2.SetFillColorAlpha(ROOT.kBlue + 1, 0.1)
           # histChi2.SetMaximum(10)
-          histChi2.SetMaximum(3)
+          histChi2.SetMaximum(5)
           histChi2.Draw("HIST")
           # add line at nominal chi2/ndf value to guide the eye
           line = ROOT.TLine()
@@ -526,7 +526,7 @@ def makeAllPlots(
         ).GetValue()
         for binIndex, H000Meas in enumerate(H000s[0]):
           H000Meas.truth = histIntMeas.GetBinContent(binIndex + 1)  # set truth values to measured intensity
-        plotMoments(
+        plotMoments1D(
           HVals             = H000s[0],
           binning           = cfg.massBinning,
           normalizedMoments = cfg.normalizeMoments,
@@ -575,7 +575,7 @@ def makeAllPlots(
       for HPhys in momentResultsPhys:
         # load integral matrix
         binLabel = MomentCalculator.binLabel(HPhys)
-        accIntMatrix = AcceptanceIntegralMatrix(
+        accIntMatrix = AcceptanceIntegralMatrix(  # dummy matrix without dataset
           indicesMeas = HPhys.indices,  #TODO use correct indices here
           indicesPhys = HPhys.indices,
           dataSet = DataSet(
@@ -584,10 +584,10 @@ def makeAllPlots(
             nmbGenEvents   = 0,
             polarization   = "beamPol" if HPhys.indices.polarized else None,
           ),
-        )  # dummy matrix without dataset
+        )
         accIntMatrix.load(f"{dataCfg.outFileDirPath}/integralMatrix_{binLabel}.npy")
         plotComplexMatrix(
-          complexMatrix     = accIntMatrix.matrixNormalized,
+          complexMatrix     = accIntMatrix.matrixNormalized,  #TODO can normalize matrix only if it is square; plot unnormalized otherwise
           pdfFileNamePrefix = f"{dataCfg.outFileDirPath}/accMatrix_{binLabel}_",
           axisTitles        = ("Physical Moment Index", "Measured Moment Index"),
           plotTitle         = f"{binLabel}: "r"$\mathrm{\mathbf{I}}_\text{acc}$, ",
@@ -606,9 +606,9 @@ def makeAllPlots(
   if cfg.plotAccPsMoments:
     # load accepted phase-space moments
     try:
-      print(f"Reading measured moments for accepted phase-space MC from file '{momentResultsFileBaseName}_accPs_meas.pkl'")
+      print(f"Reading measured moments for accepted phase-space MC")
       momentResultsAccPsMeas = MomentResultsKinematicBinning.loadPickle(f"{momentResultsFileBaseName}_accPs_meas.pkl")
-      print(f"Reading physical moments for accepted phase-space MC from file '{momentResultsFileBaseName}_accPs_phys.pkl'")
+      print(f"Reading physical moments for accepted phase-space MC")
       momentResultsAccPsPhys = MomentResultsKinematicBinning.loadPickle(f"{momentResultsFileBaseName}_accPs_phys.pkl")
     except FileNotFoundError as e:
       print(f"Warning: File not found. Cannot plot accepted phase-space moments. {e}")
@@ -619,7 +619,7 @@ def makeAllPlots(
         # plot mass dependences of all phase-space moments
         for qnIndex in momentIndices.qnIndices:
           HVals = tuple(MomentValueAndTruth(*momentResultInBin[qnIndex]) for momentResultInBin in momentResultsAccPsMeas)
-          plotMoments(
+          plotMoments1D(
             HVals             = HVals,
             binning           = cfg.massBinning,
             normalizedMoments = cfg.normalizeMoments,
@@ -664,50 +664,21 @@ def makeAllPlots(
             )
 
 
-if __name__ == "__main__":
-  # cfg = deepcopy(CFG_KEVIN)  # perform analysis of Kevin's polarizedK- K_S Delta++ data
-  # cfg = deepcopy(CFG_UNPOLARIZED_ETAPETA)  # perform analysis of Will's unpolarized eta' eta data
-  # cfg = deepcopy(CFG_POLARIZED_ETAPI0)  # perform analysis of Nizar's polarized eta pi0 data
-  # cfg = deepcopy(CFG_POLARIZED_ETAPPI0)  # perform analysis of Zach's polarized eta' pi0 data
-  # cfg = deepcopy(CFG_POLARIZED_KSKL)  # perform analysis of Gabriel's polarized K_S K_L data
-  # cfg = deepcopy(CFG_UNPOLARIZED_PIPI_CLAS)  # perform analysis of unpolarized pi+ pi- data
-  # compareTo = ComparisonMomentsType.CLAS
-  # compareTo = ComparisonMomentsType.JPAC
-  # cfg = deepcopy(CFG_UNPOLARIZED_PIPI_PWA)  # perform analysis of unpolarized pi+ pi- data
-  # compareTo = ComparisonMomentsType.PWA
-  # cfg = deepcopy(CFG_UNPOLARIZED_PIPI_JPAC)  # perform analysis of unpolarized pi+ pi- data
-  # compareTo = ComparisonMomentsType.JPAC
-  cfg = deepcopy(CFG_POLARIZED_PIPI)  # perform analysis of polarized pi+ pi- data
-  compareTo = None
-  # compareTo = ComparisonMomentsType.PWA
-  # compareTo = ("./plots/PiPiPol/2018_08/tbin_0.1_0.2/PARA_0.maxL_4/unnorm_moments_phys.pkl", "True Values")
-  # compareTo = ("./plots/PiPiPol.SDME.rho/2017_01/tbin_0.1_0.2/PARA_0.maxL_4/unnorm_moments_phys.pkl", "ver04")
-  # compareTo = ("./plots/PiPiPol.SDME.rho.phiNeg/2017_01/tbin_0.1_0.2/PARA_0.maxL_8/unnorm_moments_phys.pkl", "ver04")
-  # compareTo = ("./plots/PiPiPol.SDME.rho.phiPos/2017_01/tbin_0.1_0.2/PARA_0.maxL_8/unnorm_moments_phys.pkl", "ver04")
-  # compareTo = ("./plots/PiPiPol.SDME.rho/2017_01_ver05/tbin_0.100_0.114/PARA_0.maxL_8/unnorm_moments_phys.pkl", "w/o Cut")
-  # compareTo = ("./plots/PiPiPol.rho/2018_08/tbin_0.1_0.2/PARA_0.maxL_4/unnorm_moments_phys.pkl", "w/o Cut")
-  # compareTo = ("./plots/PiPiPol.rho/2018_08/tbin_0.1_0.2/PARA_0.maxL_8/unnorm_moments_phys.pkl", "w/o Cut")
-  plotCompareUncert = True
-  # plotCompareUncert = False
-  #
-  # cfg = deepcopy(CFG_UNPOLARIZED_PIPP)  # perform analysis of unpolarized pi+ p data
-
-  scaleFactorPhysicalMoments = 1.0  # no scaling
-  # scaleFactorPhysicalMoments = 0.5  # account for phi <> 0 cut
-  yAxisUnit = ""
-  # scaleFactorPhysicalMoments = 1.0 / (0.01 * 0.1 * 0.1305 * 1e6)  # [ub / GeV^3]; from 1 / ([10 MeV mass bin width] * [0.1 GeV^2 t bin width] * L) with L(Fall 2018) = 0.1305 pb^{-1}
-  # yAxisUnit = " [#mub/GeV^{3}]"
-  # scaleFactorPhysicalMoments = 1.0 / (0.250 * 0.1305 * 1e3)  # [nb / GeV]; from 1 / ([250 MeV mass bin width] * L) with L(Fall 2018) = 0.1305 pb^{-1}
-  # yAxisUnit = " [nb/GeV]"
-  # normalizeComparisonMoments = True  # whether to scale comparison moments to estimated moments
-  normalizeComparisonMoments = False
-  # cfg.nmbBootstrapSamples = 10000  # number of bootstrap samples used for uncertainty estimation
-  # cfg.massBinning         = HistAxisBinning(nmbBins = 10, minVal = 0.75, maxVal = 0.85)  # fit only rho region
-  # cfg.polarization = None  # treat data as unpolarized
-  # cfg.plotMomentsInBins = True
-  # cfg.plotAccIntegralMatrices = True
-  # cfg.plotMeasuredMoments = True
-
+def plotMoments(
+  cfg:                         AnalysisConfig,
+  scaleFactorPhysicalMoments:  float = 1.0,    # optional scale factor for physical moments; can be used to convert number of events to cross section
+  compareTo:                   ComparisonMomentsType | tuple[str, str] | None = None,
+  # if `ComparisonMomentsType`, comparison moments are read from predefined sources
+  # if `tuple[str, str]`, moment file is loaded from path given by first element, legend label is given by second element
+  # if `None`, no comparison moments are plotted
+  normalizeComparisonMoments:  bool  = False,  # whether to scale comparison moments
+  plotComparisonMomentsUncert: bool  = False,  # whether to plot uncertainties of comparison moments
+  outFileType:                 str   = "pdf",  # "pdf" or "root"
+  yAxisUnit:                   str   = "",     # optional unit for moment values
+) -> None:
+  """Plots the results of the moment analysis. The moment values are
+  read from files produced by the function defined in
+  `calculateMoments.py` that calculates the moments."""
   print(f"Calculating moments for subsystem '{cfg.subsystem}':")
   for dataPeriod in cfg.dataPeriods:
     for tBinLabel in cfg.tBinLabels:
@@ -726,8 +697,6 @@ if __name__ == "__main__":
           with open(logFilePath, "w") as logFile, pipes(stdout = logFile, stderr = STDOUT):  # redirect all output into log file
             Utilities.printGitInfo()
             timer = Utilities.Timer()
-            ROOT.gROOT.SetBatch(True)
-            setupPlotStyle()
             print(f"Using analysis configuration:\n{cfg}")
             print(f"Using dataset configuration:\n{dataCfg}")
             timer.start("Total execution time")
@@ -738,10 +707,68 @@ if __name__ == "__main__":
               scaleFactorPhysicalMoments  = scaleFactorPhysicalMoments,
               compareTo                   = compareTo,
               normalizeComparisonMoments  = normalizeComparisonMoments,
-              plotComparisonMomentsUncert = plotCompareUncert,
-              outFileType                 = "pdf",
-              # outFileType                 = "root",
+              plotComparisonMomentsUncert = plotComparisonMomentsUncert,
+              outFileType                 = outFileType,
               yAxisUnit                   = yAxisUnit,
             )
             timer.stop("Total execution time")
             print(timer.summary)
+
+
+if __name__ == "__main__":
+  ROOT.gROOT.SetBatch(True)
+  setupPlotStyle()
+
+  # cfg = deepcopy(CFG_KEVIN)  # perform analysis of Kevin's polarizedK- K_S Delta++ data
+  # cfg = deepcopy(CFG_UNPOLARIZED_ETAPETA)  # perform analysis of Will's unpolarized eta' eta data
+  # cfg = deepcopy(CFG_POLARIZED_ETAPI0)  # perform analysis of Nizar's polarized eta pi0 data
+  # cfg = deepcopy(CFG_POLARIZED_ETAPPI0)  # perform analysis of Zach's polarized eta' pi0 data
+  # cfg = deepcopy(CFG_POLARIZED_KSKL)  # perform analysis of Gabriel's polarized K_S K_L data
+  # cfg = deepcopy(CFG_UNPOLARIZED_PIPI_CLAS)  # perform analysis of unpolarized pi+ pi- data
+  # compareTo = ComparisonMomentsType.CLAS
+  # compareTo = ComparisonMomentsType.JPAC
+  # cfg = deepcopy(CFG_UNPOLARIZED_PIPI_PWA)  # perform analysis of unpolarized pi+ pi- data
+  # compareTo = ComparisonMomentsType.PWA
+  # cfg = deepcopy(CFG_UNPOLARIZED_PIPI_JPAC)  # perform analysis of unpolarized pi+ pi- data
+  # compareTo = ComparisonMomentsType.JPAC
+  cfg = deepcopy(CFG_POLARIZED_PIPI)  # perform analysis of polarized pi+ pi- data
+  # compareTo = None
+  # compareTo = ComparisonMomentsType.PWA
+  # compareTo = ("./plots/PiPiPol.SDME.rho/2017_01/tbin_0.1_0.2/PARA_0.maxL_4/unnorm_moments_phys.pkl", "ver04")
+  # compareTo = ("./plots/PiPiPol.SDME.rho.phiNeg/2017_01/tbin_0.1_0.2/PARA_0.maxL_8/unnorm_moments_phys.pkl", "ver04")
+  # compareTo = ("./plots/PiPiPol.SDME.rho.phiPos/2017_01/tbin_0.1_0.2/PARA_0.maxL_8/unnorm_moments_phys.pkl", "ver04")
+  # compareTo = ("./plots/PiPiPol.SDME.rho/2017_01_ver05/tbin_0.100_0.114/PARA_0.maxL_8/unnorm_moments_phys.pkl", "w/o Cut")
+  # compareTo = ("./plots/PiPiPol.rho/2018_08/tbin_0.1_0.2/PARA_0.maxL_4/unnorm_moments_phys.pkl", "w/o Cut")
+  # compareTo = ("./plots/PiPiPol/2017_01_ver05/tbin_0.100_0.114/PARA_0.maxL_6/unnorm_moments_phys_shifted.pkl", "Shifted")
+  # plotCompareUncert = True
+  compareTo = ("./plots/PiPiPol/2017_01_ver05/tbin_0.100_0.114/PARA_0.maxL_6/unnorm_moments_phys_shifted.pkl", "True Values")
+  plotCompareUncert = False
+  #
+  # cfg = deepcopy(CFG_UNPOLARIZED_PIPP)  # perform analysis of unpolarized pi+ p data
+
+  scaleFactorPhysicalMoments = 1.0  # no scaling
+  # scaleFactorPhysicalMoments = 0.5  # account for phi <> 0 cut
+  yAxisUnit = ""
+  # scaleFactorPhysicalMoments = 1.0 / (0.01 * 0.1 * 0.1305 * 1e6)  # [ub / GeV^3]; from 1 / ([10 MeV mass bin width] * [0.1 GeV^2 t bin width] * L) with L(Fall 2018) = 0.1305 pb^{-1}
+  # yAxisUnit = " [#mub/GeV^{3}]"
+  # scaleFactorPhysicalMoments = 1.0 / (0.250 * 0.1305 * 1e3)  # [nb / GeV]; from 1 / ([250 MeV mass bin width] * L) with L(Fall 2018) = 0.1305 pb^{-1}
+  # yAxisUnit = " [nb/GeV]"
+  normalizeComparisonMoments = True  # whether to scale comparison moments to estimated moments
+  # normalizeComparisonMoments = False
+  # cfg.nmbBootstrapSamples = 10000  # number of bootstrap samples used for uncertainty estimation
+  # cfg.massBinning         = HistAxisBinning(nmbBins = 10, minVal = 0.75, maxVal = 0.85)  # fit only rho region
+  # cfg.polarization = None  # treat data as unpolarized
+  cfg.plotMomentsInBins = True
+  # cfg.plotAccIntegralMatrices = True
+  # cfg.plotMeasuredMoments = True
+
+  plotMoments(
+    cfg                         = cfg,
+    scaleFactorPhysicalMoments  = scaleFactorPhysicalMoments,
+    compareTo                   = compareTo,
+    normalizeComparisonMoments  = normalizeComparisonMoments,
+    plotComparisonMomentsUncert = plotCompareUncert,
+    outFileType                 = "pdf",
+    # outFileType                 = "root",
+    yAxisUnit                   = yAxisUnit,
+  )

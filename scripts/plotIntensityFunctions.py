@@ -2,8 +2,8 @@
 """
 This module plots the intensity distributions that correspond to the
 moments estimated from data. The moment values are read from files
-produced by the script `calculateMoments.py` that calculates the
-moments.
+produced by the function defined in `calculateMoments.py` that
+calculates the moments.
 
 Usage: Run this module as a script to generate the output files.
 """
@@ -15,10 +15,12 @@ from copy import deepcopy
 import ctypes
 import functools
 import numpy as np
+import os
 from scipy.optimize import minimize
 
 import ROOT
 ROOT.PyConfig.DisableRootLogon = True  # prevent loading of `~/.rootlogon.C`
+from wurlitzer import pipes, STDOUT
 
 from moments.MomentCalculator import (
   MomentResult,
@@ -26,6 +28,7 @@ from moments.MomentCalculator import (
   QnMomentIndex,
 )
 from workflow.AnalysisConfig import (
+  AnalysisConfig,
   BeamPolInfo,
   BEAM_POL_INFOS,
   CFG_POLARIZED_ETAPI0,
@@ -50,49 +53,51 @@ class IntensityFunctor:
 
   def __init__(
     self,
-    momentResults: MomentResult,
+    momentResult:  MomentResult,
     beamPol:       float = 0.0,
     onlyNegValues: bool  = False,  # if True, return only negative values of intensity function
     invertSign:    bool  = False,  # if True, invert sign of intensity function
   ) -> None:
-    self.momentResults = momentResults
+    self.momentResult  = momentResult
+    self.nmbMoments    = len(self.momentResult)
     self.beamPol       = beamPol
     self.onlyNegValues = onlyNegValues
     self.invertSign    = invertSign
+    self.baseFcnValues = np.zeros((self.nmbMoments, ), dtype = np.float64)  # array for basis function values
     # get moment values as flat, real-valued array
-    # construct quantum-number index ranges that correspond to purely real and purely imaginary moments, respectively
-    indices = self.momentResults.indices
-    maxL = indices.maxL
-    reIndexRange = (
-      QnMomentIndex(momentIndex = 0, L = 0,    M = 0),
-      QnMomentIndex(momentIndex = 1, L = maxL, M = maxL),
-    )  # all H_0 and H_1 moments are real-valued
-    imIndexRange = (
-      QnMomentIndex(momentIndex = 2, L = 1,    M = 1),
-      QnMomentIndex(momentIndex = 2, L = maxL, M = maxL)
-    )  # all H_2 moments are purely imaginary; all H_2(L, 0) are 0
-    # convert to flat-index ranges
-    self.reSlice = slice(indices[reIndexRange[0]], indices[reIndexRange[1]] + 1)
-    self.imSlice = slice(indices[imIndexRange[0]], indices[imIndexRange[1]] + 1)
-    # copy values
-    nmbMoments = len(self.momentResults)
-    self.momentValues = np.zeros((nmbMoments, ), dtype = np.float64)
-    self.momentValues[self.reSlice] = np.real(self.momentResults._valsFlatIndex[self.reSlice])
-    self.momentValues[self.imSlice] = np.imag(self.momentResults._valsFlatIndex[self.imSlice])
+    self.momentValues = np.zeros((self.nmbMoments, ), dtype = np.float64)
+    indices = self.momentResult.indices
+    if beamPol == 0.0:
+      # copy moment values
+      self.momentValues = np.real(self.momentResult._valsFlatIndex)
+    else:
+      # construct quantum-number index ranges that correspond to purely real and purely imaginary moments, respectively
+      maxL = indices.maxL
+      reIndexRange = (
+        QnMomentIndex(momentIndex = 0, L = 0,    M = 0),
+        QnMomentIndex(momentIndex = 1, L = maxL, M = maxL),
+      )  # all H_0 and H_1 moments are real-valued
+      imIndexRange = (
+        QnMomentIndex(momentIndex = 2, L = 1,    M = 1),
+        QnMomentIndex(momentIndex = 2, L = maxL, M = maxL)
+      )  # all H_2 moments are purely imaginary; all H_2(L, 0) are 0
+      # convert to flat-index ranges
+      self.reSlice = slice(indices[reIndexRange[0]], indices[reIndexRange[1]] + 1)
+      self.imSlice = slice(indices[imIndexRange[0]], indices[imIndexRange[1]] + 1)
+      # copy moment values
+      self.momentValues[self.reSlice] = np.real(self.momentResult._valsFlatIndex[self.reSlice])
+      self.momentValues[self.imSlice] = np.imag(self.momentResult._valsFlatIndex[self.imSlice])
 
-  def __call__(
+  def calcBaseFcnValues(
     self,
     args: np.ndarray,  # 3 arguments: <cos(theta)>, <phi [deg]>, <Phi [deg]>
-    _:    np.ndarray,  # unused argument; required by ROOT
-  ) -> float:
-    """Calculates intensity function"""
+  ) -> None:
+    """Calculates basis function values for all moments"""
+    indices  = self.momentResult.indices
     cosTheta = args[0]
     # convert azimuthal angles from degrees to radians
     phi      = args[1] * ROOT.TMath.DegToRad()
     Phi      = args[2] * ROOT.TMath.DegToRad()
-    # calculate basis functions for all moments
-    self.baseFcnValues = np.zeros((len(self.momentResults), ), dtype = np.float64)
-    indices = self.momentResults.indices
     for flatIndex in indices.flatIndices:
       qnIndex = indices[flatIndex]
       self.baseFcnValues[flatIndex] = ROOT.f_basis(
@@ -102,6 +107,14 @@ class IntensityFunctor:
         Phi,
         self.beamPol,
     )
+
+  def __call__(
+    self,
+    args: np.ndarray,  # 3 arguments: <cos(theta)>, <phi [deg]>, <Phi [deg]>
+    _:    np.ndarray,  # unused argument; required by ROOT
+  ) -> float:
+    """Calculates intensity function"""
+    self.calcBaseFcnValues(args)  # calculate basis functions for all moments
     # calculate intensity
     intensity = float(self.momentValues @ self.baseFcnValues)
     if self.onlyNegValues and intensity > 0:
@@ -109,32 +122,52 @@ class IntensityFunctor:
     return -intensity if self.invertSign else intensity
 
 
-class IntensitySignificanceFunctor:
-  """Functor that calculates the significance of the deviation of the intensity function from 0 for physical parts of moments"""
+class IntensityUncertFunctor:
+  """Functor that calculates the uncertainty of the intensity function value for physical parts of moments"""
 
   def __init__(
     self,
-    momentResults: MomentResult,
+    momentResult:  MomentResult,
     beamPol:       float = 0.0,
     onlyNegValues: bool  = False,  # if True, return only negative values of intensity function
     invertSign:    bool  = False,  # if True, invert sign of significance function
   ) -> None:
     self.intensityFunctor = IntensityFunctor(
-      momentResults = momentResults,
+      momentResult  = momentResult,
       beamPol       = beamPol,
       onlyNegValues = onlyNegValues,
       invertSign    = invertSign,
     )
-    momentResults = self.intensityFunctor.momentResults
+    momentResult = self.intensityFunctor.momentResult
+    nmbMoments   = self.intensityFunctor.nmbMoments
     # copy covariance matrix
-    nmbMoments = len(momentResults)
     self.covMatrix = np.zeros((nmbMoments, nmbMoments), dtype = np.float64)
-    reSlice = self.intensityFunctor.reSlice
-    imSlice = self.intensityFunctor.imSlice
-    self.covMatrix[reSlice, reSlice] = momentResults._V_ReReFlatIndex[reSlice, reSlice]
-    self.covMatrix[imSlice, imSlice] = momentResults._V_ImImFlatIndex[imSlice, imSlice]
-    self.covMatrix[reSlice, imSlice] = momentResults._V_ReImFlatIndex[reSlice, imSlice]
-    self.covMatrix[imSlice, reSlice] = momentResults._V_ReImFlatIndex[reSlice, imSlice].T
+    if beamPol == 0.0:
+      self.covMatrix = momentResult._V_ReReFlatIndex
+    else:
+      reSlice = self.intensityFunctor.reSlice
+      imSlice = self.intensityFunctor.imSlice
+      self.covMatrix[reSlice, reSlice] = momentResult._V_ReReFlatIndex[reSlice, reSlice]
+      self.covMatrix[imSlice, imSlice] = momentResult._V_ImImFlatIndex[imSlice, imSlice]
+      self.covMatrix[reSlice, imSlice] = momentResult._V_ReImFlatIndex[reSlice, imSlice]
+      self.covMatrix[imSlice, reSlice] = momentResult._V_ReImFlatIndex[reSlice, imSlice].T
+
+  def __call__(
+    self,
+    args: np.ndarray,  # 3 arguments: <cos(theta)>, <phi [deg]>, <Phi [deg]>
+    _:    np.ndarray,  # unused argument required by ROOT
+  ) -> float:
+    """Calculates uncertainty function"""
+    # calculate intensity value
+    self.intensityFunctor.calcBaseFcnValues(args)
+    baseFcnValues = self.intensityFunctor.baseFcnValues
+    # calculate standard deviation of intensity function
+    standardDev = float(np.sqrt(baseFcnValues @ self.covMatrix @ baseFcnValues))  # since baseFcnValues has shape (nmbMoments, ) it does not need to be transposed
+    return standardDev
+
+
+class IntensitySignificanceFunctor(IntensityUncertFunctor):
+  """Functor that calculates the significance of the deviation of the intensity function from 0 for physical parts of moments"""
 
   def __call__(
     self,
@@ -236,24 +269,17 @@ class IntensityIntegralFunctor:
 
 
 def makeIntensityPositiveDefinite(
-  momentResults:    MomentResult,
-  beamPol:          float = 0.0,
-  # relMargin:        float = -1e-4,  # allow for small relative negative values of intensity integral to keep integral in a region, where its derivatives are still defined
+  momentResult:     MomentResult,
+  beamPol:          float,
+  maxNmbIterations: int,    # maximum number of iterations for minimization
+  relTolerance:     float,  # relative tolerance for violation of constraint that integral of negative part of intensity function is 0
   relMargin:        float = 0.0,
-  # L_max = 4
-  relTolerance:     float = 5e-5,  # relative tolerance for violation of constraint that integral of negative part of intensity function is 0
-  maxNmbIterations: int   = 2000,  # maximum number of iterations for minimization
-  # # L_max = 6
-  # relTolerance:     float = 5e-4,
-  # maxNmbIterations: int   = 7000,
-  # # L_max = 8
-  # relTolerance:     float = 5e-3,
-  # maxNmbIterations: int   = 20000,
+  # relMargin:        float = -1e-4,  # allow for small relative negative values of intensity integral to keep integral in a region, where its derivatives are still defined
 ) -> tuple[MomentResult, float]:
   """Performs minimal shift of moment values to make intensity function positive definite and returns shifted moments and the chi^2 of the shift"""
   print(f"Making intensity function positive definite by shifting moment values")
   negIntensitySignificanceFunctor = IntensitySignificanceFunctor(  # significance of negative part of intensity function
-    momentResults = momentResults,
+    momentResult  = momentResult,
     beamPol       = beamPol,
     onlyNegValues = True,
   )
@@ -313,16 +339,19 @@ def makeIntensityPositiveDefinite(
   print(f"Integral of negative intensity for original moment values = {integral}")
   print(f"Integral of negative intensity for shifted  moment values = {negIntensityIntegralFcn(H_shifted)}; ratio = {negIntensityIntegralFcn(H_shifted) / integral if integral != 0 else float('nan')}")
   # construct new MomentResult object with shifted moment values
-  momentResultsShifted = deepcopy(momentResults)
-  reSlice = negIntensityFunctor.reSlice
-  imSlice = negIntensityFunctor.imSlice
-  momentResultsShifted._valsFlatIndex[reSlice] = H_shifted[reSlice]
-  momentResultsShifted._valsFlatIndex[imSlice] = H_shifted[imSlice] * 1j  # convert to purely imaginary
-  return momentResultsShifted, result.fun
+  momentResultShifted = deepcopy(momentResult)
+  if beamPol == 0.0:
+    momentResultShifted._valsFlatIndex = H_shifted
+  else:
+    reSlice = negIntensityFunctor.reSlice
+    imSlice = negIntensityFunctor.imSlice
+    momentResultShifted._valsFlatIndex[reSlice] = H_shifted[reSlice]
+    momentResultShifted._valsFlatIndex[imSlice] = H_shifted[imSlice] * 1j  # convert to purely imaginary
+  return momentResultShifted, result.fun
 
 
-def plotIntensityFcn(
-  momentResults:            MomentResult,
+def makeIntensityFunctionPlots(
+  momentResult:             MomentResult,
   massBinIndex:             int,
   beamPolInfo:              BeamPolInfo | None,
   outputDirPath:            str,
@@ -332,15 +361,15 @@ def plotIntensityFcn(
   makeIntensityPosDefinite: bool                            = False,  # if True, shift moment values such that intensity function is positive definite
   scaleFactor:              float | None                    = None,   # scale intensity function with this factor
 ) -> MomentResult | None:  # return moments shifted such that intensity function is positive definite
-  """Draw intensity function in given mass bin and save PDF to output directory"""
+  """Plots intensity function in given mass bin and writes plots to output directory"""
   print(f"Plotting intensity function for mass bin {massBinIndex} using {beamPolInfo} and intensity terms {useIntensityTerms.value}")
   if scaleFactor is not None:
     print(f"Scaling moments by factor {scaleFactor}")
-    momentResults = deepcopy(momentResults)
-    momentResults.scaleBy(scaleFactor)
+    momentResult = deepcopy(momentResult)
+    momentResult.scaleBy(scaleFactor)
   # draw intensity function as 3D plot
   # formula uses variables: x = cos(theta) in [-1, +1]; y = phi in [-180, +180] deg; z = Phi in [-180, +180] deg
-  intensityFormula = momentResults.intensityFormula(
+  intensityFormula = momentResult.intensityFormula(
     polarization      = beamPolInfo.pol if beamPolInfo is not None else None,
     thetaFormula      = "std::acos(x)",
     phiFormula        = "TMath::DegToRad() * y",
@@ -373,32 +402,58 @@ def plotIntensityFcn(
     histTitle          = f"Intensity Function, Negative Part;cos#theta_{{{coordSysLabel}}};#phi_{{{coordSysLabel}}} [deg];#Phi [deg]",
     showNegativeValues = False,
   )
-  # draw statistical significance of negative part of intensity function (if any)
+  # draw statistical uncertainty of intensity function
   beamPol = beamPolInfo.pol if beamPolInfo is not None else 0.0
+  intensityUncertFunctor = IntensityUncertFunctor(
+    momentResult = momentResult,
+    beamPol      = beamPol,
+  )
+  intensityFcnUncert = ROOT.TF3(f"intensityFcnUncert_{useIntensityTerms.value}_bin_{massBinIndex}", intensityUncertFunctor, -1, +1, -180, +180, -180, +180)
+  drawTF3(
+    fcn         = intensityFcnUncert,
+    binnings    = binnings,
+    outFilePath = f"{outputDirPath}/{intensityFcnUncert.GetName()}.png",
+    histTitle   = f"Intensity Uncertainty;cos#theta_{{{coordSysLabel}}};#phi_{{{coordSysLabel}}} [deg];#Phi [deg]",
+  )
+  # draw statistical significance of negative part of intensity function (if any)
   intensitySignificanceFunctor = IntensitySignificanceFunctor(
-    momentResults = momentResults,
+    momentResult  = momentResult,
     beamPol       = beamPol,
     onlyNegValues = True,  # only show negative part of intensity function
     invertSign    = True,  # invert sign of significance function to make negative part of intensity function positive
   )
-  intensitySignificanceFcn = ROOT.TF3(f"intensitySignificanceFcn_{useIntensityTerms.value}_bin_{massBinIndex}", intensitySignificanceFunctor, -1, +1, -180, +180, -180, +180)
+  intensityFcnSignificance = ROOT.TF3(f"intensityFcnSignificance_{useIntensityTerms.value}_bin_{massBinIndex}_neg", intensitySignificanceFunctor, -1, +1, -180, +180, -180, +180)
   drawTF3(
-    fcn         = intensitySignificanceFcn,
+    fcn         = intensityFcnSignificance,
     binnings    = binnings,
-    outFilePath = f"{outputDirPath}/{intensitySignificanceFcn.GetName()}.png",
+    outFilePath = f"{outputDirPath}/{intensityFcnSignificance.GetName()}.png",
     histTitle   = f"Intensity Significance;cos#theta_{{{coordSysLabel}}};#phi_{{{coordSysLabel}}} [deg];#Phi [deg]",
   )
   momentsShifted = None
   if makeIntensityPosDefinite and useIntensityTerms == MomentResult.IntensityTermsType.PARITY_CONSERVING:
     #TODO this code works only for parity-conserving moments
+    maxL = momentResult.indices.maxL
+    maxNmbIterations = 20000  # maximum number of iterations for minimization
+    relTolerance     = 5e-3   # relative tolerance for violation of constraint that integral of negative part of intensity function is 0
+    if maxL <= 4:
+      maxNmbIterations = 2000
+      relTolerance     = 5e-5
+    elif 5 <= maxL <= 6:
+      maxNmbIterations = 7000
+      relTolerance     = 5e-4
     # make intensity function positive definite by shifting moment values and draw negative part to confirm
-    momentsShifted, chi2 = makeIntensityPositiveDefinite(momentResults, beamPol = beamPol)
+    momentsShifted, chi2 = makeIntensityPositiveDefinite(
+      momentResult     = momentResult,
+      beamPol          = beamPol,
+      maxNmbIterations = maxNmbIterations,
+      relTolerance     = relTolerance,
+    )
     # plot intensity function for shifted moment values
     intensityFunctorShifted = IntensityFunctor(
-      momentResults = momentsShifted,
-      beamPol       = beamPol,
+      momentResult = momentsShifted,
+      beamPol      = beamPol,
     )
-    intensityFcnShifted = ROOT.TF3(f"intensityFcnShifted_{useIntensityTerms.value}_bin_{massBinIndex}", intensityFunctorShifted, -1, +1, -180, +180, -180, +180)
+    intensityFcnShifted = ROOT.TF3(f"intensityFcn_shifted_{useIntensityTerms.value}_bin_{massBinIndex}", intensityFunctorShifted, -1, +1, -180, +180, -180, +180)
     drawTF3(
       fcn         = intensityFcnShifted,
       binnings    = binnings,
@@ -408,7 +463,7 @@ def plotIntensityFcn(
     # plot negative part of intensity function for shifted moment values
     intensityFunctorShifted.onlyNegValues = True  # only show negative part of intensity function
     intensityFunctorShifted.invertSign    = True  # invert sign of significance function to make negative part of intensity function positive
-    intensityFcnShiftedNeg = ROOT.TF3(f"intensityFcnShifted_{useIntensityTerms.value}_bin_{massBinIndex}_neg", intensityFunctorShifted, -1, +1, -180, +180, -180, +180)
+    intensityFcnShiftedNeg = ROOT.TF3(f"intensityFcn_shifted_{useIntensityTerms.value}_bin_{massBinIndex}_neg", intensityFunctorShifted, -1, +1, -180, +180, -180, +180)
     drawTF3(
       fcn         = intensityFcnShiftedNeg,
       binnings    = binnings,
@@ -438,7 +493,7 @@ def plotIntensityFcn(
     # draw intensity as function of phi and Phi for fixed cos(theta) value
     cosTheta = 0.0  # fixed value of cos(theta)
     # formula uses variables: x = phi in [-180, +180] deg; y = Phi in [-180, +180] deg
-    intensityFormulaFixedCosTheta = momentResults.intensityFormula(
+    intensityFormulaFixedCosTheta = momentResult.intensityFormula(
       polarization      = beamPolInfo.pol,
       thetaFormula      = f"std::acos({cosTheta})",
       phiFormula        = "TMath::DegToRad() * x",
@@ -456,60 +511,89 @@ def plotIntensityFcn(
   return momentsShifted
 
 
+def plotIntensityFunctions(
+  cfg:                      AnalysisConfig,
+  momentType:               str,                        # type of moments to read from file: "phys" or "meas"
+  makeIntensityPosDefinite: bool,                       # if True, perform minimal shift of moment values to make the intensity functions positive definite
+  overrideBeamPolInfo:      BeamPolInfo | None = None,  # if provided, this beam polarization info will override the one in BEAM_POL_INFOS
+  scaleFactor:              float | None       = None,  # scale moments by this factor before plotting intensity functions
+) -> None:
+  """Plots the intensity distributions that correspond to the moments
+  estimated from data. The moment values are read from files produced
+  by the function defined in `calculateMoments.py` that calculates the
+  moments."""
+  print(f"Plotting intensity functions for subsystem '{cfg.subsystem}':")
+  for dataPeriod in cfg.dataPeriods:
+    for tBinLabel in cfg.tBinLabels:
+      for beamPolLabel in cfg.beamPolLabels:
+        for maxL in cfg.maxLs:
+          fitResultDirPath = cfg.outFileDirPath(dataPeriod, tBinLabel, beamPolLabel, maxL)
+          thisSourceFileName = os.path.basename(__file__)
+          logFilePath = f"{fitResultDirPath}/{os.path.splitext(thisSourceFileName)[0]}_{cfg.outFileNamePrefix}.log"
+          print(f"Writing output to log file '{logFilePath}'")
+          with open(logFilePath, "w") as logFile, pipes(stdout = logFile, stderr = STDOUT):  # redirect all output into log file
+            Utilities.printGitInfo()
+            timer = Utilities.Timer()
+            timer.start("Total execution time")
+            print(f"Plotting intensity functions for data period '{dataPeriod}', t bin '{tBinLabel}', beam-polarization orientation '{beamPolLabel}', and L_max = {maxL}")
+            momentResultsFilePath = f"{fitResultDirPath}/{cfg.outFileNamePrefix}_moments_{momentType}.pkl"
+            momentResults = MomentResultsKinematicBinning.loadPickle(momentResultsFilePath)
+            for useIntensityTerms in (
+              # MomentResult.IntensityTermsType.ALL,
+              MomentResult.IntensityTermsType.PARITY_CONSERVING,
+              # MomentResult.IntensityTermsType.PARITY_VIOLATING,
+            ):
+              momentsShifted = []
+              for massBinIndex, momentResult in enumerate(momentResults):
+                print(f"Plotting intensity function for {momentResult.binCenters=}")
+                momentsShifted.append(
+                  makeIntensityFunctionPlots(
+                    momentResult             = momentResult,
+                    massBinIndex             = massBinIndex,
+                    beamPolInfo              = overrideBeamPolInfo if overrideBeamPolInfo is not None else BEAM_POL_INFOS[dataPeriod[:7]][beamPolLabel],
+                    outputDirPath            = fitResultDirPath,
+                    nmbBinsPerAxis           = 50,
+                    useIntensityTerms        = useIntensityTerms,
+                    coordSysLabel            = cfg.frame.name,
+                    makeIntensityPosDefinite = makeIntensityPosDefinite,
+                    scaleFactor              = scaleFactor,
+                  )
+                )
+              # save shifted moments to file
+              if momentsShifted and all(m is not None for m in momentsShifted):
+                momentResultsShifted = MomentResultsKinematicBinning(momentsShifted)
+                momentResultsShifted.savePickle(momentResultsFilePath.replace(".pkl", f"_shifted.pkl"))
+            timer.stop("Total execution time")
+            print(timer.summary)
+
+
 if __name__ == "__main__":
-  RootUtilities.loadBasisFunctionsLibrary()  # initializes OpenMP and loads `cpp/basisFunctions.C`
   Utilities.printGitInfo()
-  timer = Utilities.Timer()
-  timer.start("Total execution time")
   ROOT.gROOT.SetBatch(True)
+  RootUtilities.loadBasisFunctionsLibrary()  # initializes OpenMP and loads `cpp/basisFunctions.C`
   setupPlotStyle()
 
   # cfg = deepcopy(CFG_POLARIZED_ETAPI0)  # perform analysis of Nizar's polarized eta pi0 data
   # overrideBeamPolInfo = BEAM_POL_INFOS["2018_08"]["PARA_0"]  # force beam polarization
   cfg = deepcopy(CFG_POLARIZED_PIPI)  # perform analysis of polarized pi+ pi- data
   overrideBeamPolInfo = None
-  # makeIntensityPosDefinite = True
-  makeIntensityPosDefinite = False
   scaleFactor = None
+  # scaleFactor = 1.6112841143413135  # gen MC weighted with L_max = 4 and analyzed with L_max = 4, 6, 8
+  # scaleFactor = 2.450175524066058   # acc MC weighted with L_max = 4 and analyzed with L_max = 4
+  # scaleFactor = 2.4515044898120957  # acc MC weighted with L_max = 4 and analyzed with L_max = 6
+  # scaleFactor = 2.441922028485739   # acc MC weighted with L_max = 4 and analyzed with L_max = 8
+  #
+  # scaleFactor = 1.682258789616807  # gen MC weighted with L_max = 6 and analyzed with L_max = 4, 6, 8
+  # scaleFactor = 2.5108970501733427  # acc MC weighted with L_max = 6 and analyzed with L_max = 4
+  # scaleFactor = 2.5735512097120283  # acc MC weighted with L_max = 6 and analyzed with L_max = 6
+  # scaleFactor = 2.582279973210192   # acc MC weighted with L_max = 6 and analyzed with L_max = 8
 
-  momentType = f"phys"
-  # momentType = f"meas"
-
-  print(f"Plotting intensity functions for subsystem '{cfg.subsystem}':")
-  for dataPeriod in cfg.dataPeriods:
-    for tBinLabel in cfg.tBinLabels:
-      for beamPolLabel in cfg.beamPolLabels:
-        for maxL in cfg.maxLs:
-          print(f"Plotting intensity functions for data period '{dataPeriod}', t bin '{tBinLabel}', beam-polarization orientation '{beamPolLabel}', and L_max = {maxL}")
-          fitResultDirPath = cfg.outFileDirPath(dataPeriod, tBinLabel, beamPolLabel, maxL)
-          momentResultsFilePath = f"{fitResultDirPath}/{cfg.outFileNamePrefix}_moments_{momentType}.pkl"
-          print(f"Reading moments from file '{momentResultsFilePath}'")
-          momentResults = MomentResultsKinematicBinning.loadPickle(momentResultsFilePath)
-          for useIntensityTerms in (
-            # MomentResult.IntensityTermsType.ALL,
-            MomentResult.IntensityTermsType.PARITY_CONSERVING,
-            # MomentResult.IntensityTermsType.PARITY_VIOLATING,
-          ):
-            momentsShifted = []
-            for massBinIndex, momentResultsForBin in enumerate(momentResults):
-              print(f"Plotting intensity function for {momentResultsForBin.binCenters=}")
-              momentsShifted.append(
-                plotIntensityFcn(
-                  momentResults            = momentResultsForBin,
-                  massBinIndex             = massBinIndex,
-                  beamPolInfo              = overrideBeamPolInfo if overrideBeamPolInfo is not None else BEAM_POL_INFOS[dataPeriod[:7]][beamPolLabel],
-                  outputDirPath            = fitResultDirPath,
-                  nmbBinsPerAxis           = 50,
-                  useIntensityTerms        = useIntensityTerms,
-                  coordSysLabel            = cfg.frame.name,
-                  makeIntensityPosDefinite = makeIntensityPosDefinite,
-                  scaleFactor              = scaleFactor,
-                )
-              )
-            # save shifted moments to file
-            if momentsShifted and all(m is not None for m in momentsShifted):
-              momentResultsShifted = MomentResultsKinematicBinning(momentsShifted)
-              momentResultsShifted.savePickle(momentResultsFilePath.replace(".pkl", f"_shifted.pkl"))
-
-  timer.stop("Total execution time")
-  print(timer.summary)
+  plotIntensityFunctions(
+    cfg                      = cfg,
+    # momentType               = "meas",
+    momentType               = "phys",
+    # makeIntensityPosDefinite = True,
+    makeIntensityPosDefinite = False,
+    overrideBeamPolInfo      = overrideBeamPolInfo,
+    scaleFactor              = scaleFactor,
+  )

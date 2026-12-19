@@ -2,9 +2,9 @@
 """
 This module weights data (usually generated or accepted phase-space
 data) with the intensity distribution calculated from the results of
-the moment analysis of unpolarized or polarized pi+ pi-
-photoproduction data.  The moment values are read from files produced
-by the script `calculateMoments.py` that calculates the moments.
+the moment analysis of photoproduction data.  The moment values are
+read from files produced by the function defined in
+`calculateMoments.py` that calculates the moments.
 
 Usage: Run this module as a script to generate the output files.
 """
@@ -47,7 +47,10 @@ from workflow.AnalysisConfig import (
   CFG_UNPOLARIZED_PIPI_JPAC,
   CFG_UNPOLARIZED_PIPI_PWA,
 )
-from workflow.PlottingUtilities import setupPlotStyle
+from workflow.PlottingUtilities import (
+  HistAxisBinning,
+  setupPlotStyle,
+)
 from workflow import RootUtilities
 from workflow import Utilities
 
@@ -56,9 +59,105 @@ from workflow import Utilities
 print = functools.partial(print, flush = True)
 
 
+def weightDataWithMoments(
+  cfg:                       AnalysisConfig,
+  momentsFileName:           str,                              # base name of file containing the moment results
+  dataType:                  AnalysisConfig.DataType,          # type of data to weight, i.e. generated or accepted phase space
+  useIntensityTerms:         MomentResult.IntensityTermsType,  # type of intensity terms to use for intensity weights
+  weightInputData:           bool,                             # whether to weight the input data or converted data
+  massBinningForWeighting:   HistAxisBinning,                  # binning of the mass variable to use for weighting
+  reweightMassDistribution:  bool,                             # whether to reweight the mass distribution
+  weightedDataDirPathSuffix: str = "",                         # suffix to append to the weighted data directory path
+  limitNmbEventsTo:          int | None = None,                # maximum number of events to process, or None for no limit
+) -> None:
+  """Weights data with the intensity distribution calculated from the results of the moment analysis of photoproduction data"""
+  assert dataType in (AnalysisConfig.DataType.GENERATED_PHASE_SPACE, AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE)
+  weightedDataFileBaseName = f"weighted_mc_{dataType.name}_{useIntensityTerms.value}_{'input' if weightInputData else 'flat'}"
+  print(f"Generating weighted MC for subsystem '{cfg.subsystem}':")
+  for dataPeriod in cfg.dataPeriods:
+    for tBinLabel in cfg.tBinLabels:
+      for beamPolLabel in cfg.beamPolLabels:
+        for maxL in cfg.maxLs:
+          print(f"Generating weighted MC for data period '{dataPeriod}', t bin '{tBinLabel}', beam-polarization orientation '{beamPolLabel}', and L_max = {maxL}")
+          thisSourceFileName = os.path.basename(__file__)
+          # create directory, into which weighted data will be written
+          weightedDataDirPath = f"{cfg.dataDirBasePath}/{dataPeriod}/{tBinLabel}/{cfg.subsystem.pairLabel}/weightedMc.maxL_{maxL}{weightedDataDirPathSuffix}/{beamPolLabel}"
+          Utilities.makeDirPath(weightedDataDirPath)
+          logFilePath = f"{weightedDataDirPath}/{os.path.splitext(thisSourceFileName)[0]}_{weightedDataFileBaseName}.log"
+          print(f"Writing output to log file '{logFilePath}'")
+          with open(logFilePath, "w") as logFile, pipes(stdout = logFile, stderr = STDOUT):  # redirect all output into log file
+            Utilities.printGitInfo()
+            timer = Utilities.Timer()
+            setupPlotStyle()
+            print(f"Using analysis configuration:\n{cfg}")
+            timer.start("Total execution time")
+            momentResultsFilePath = f"{cfg.outFileDirPath(dataPeriod, tBinLabel, beamPolLabel, maxL)}/{cfg.outFileNamePrefix}_{momentsFileName}"
+            momentResults = MomentResultsKinematicBinning.loadPickle(momentResultsFilePath)
+            for massBinIndexForWeighting, massBinCenterForWeighting in enumerate(massBinningForWeighting):
+              print(f"Weighting events at mass {massBinCenterForWeighting:.{cfg.massBinning.var.nmbDigits}f} {cfg.massBinning.var.unit}")
+              # find moment result corresponding to mass-bin center
+              massBinIndexForMoments = cfg.massBinning.findBin(massBinCenterForWeighting)
+              assert massBinIndexForMoments is not None, f"Could not find bin for mass value of {massBinCenterForWeighting} {cfg.massBinning.var.unit}"
+              momentResultsForBin = momentResults[massBinIndexForMoments]
+              print(f"Weighting events with intensity function using moment values in mass bin {massBinIndexForMoments} at {momentResultsForBin.binCenters[cfg.massBinning.var]:.{cfg.massBinning.var.nmbDigits}f} {cfg.massBinning.var.unit}")
+              dataFilePath = (
+                cfg.inputFilePath    (dataType, dataPeriod, tBinLabel, beamPolLabel) if weightInputData else
+                cfg.convertedFilePath(dataType, dataPeriod, tBinLabel, beamPolLabel) or ""
+              )
+              treeName   = cfg.inputTreeName if weightInputData else cfg.convertedTreeName
+              dataFormat = cfg.inputDataFormats[dataType] if weightInputData else AnalysisConfig.DataFormat.FLAT
+              print(f"Loading input data of type '{dataType}' with format '{dataFormat}' in tree '{treeName}' from file '{dataFilePath}'")
+              beamsPolInfo = BEAM_POL_INFOS[dataPeriod[:7]][beamPolLabel]
+              weightDataWithIntensityFormula(
+                inputDataDef         = (dataFilePath, treeName, dataFormat),
+                massBinning          = massBinningForWeighting,
+                massBinIndex         = massBinIndexForWeighting,
+                intensityFormula     = momentResultsForBin.intensityFormula(
+                  polarization      = "beamPol" if beamsPolInfo is not None else None,
+                  thetaFormula      = "theta",
+                  phiFormula        = "phi",
+                  PhiFormula        = "Phi",
+                  useIntensityTerms = useIntensityTerms,
+                ),
+                weightedDataFilePath = f"{weightedDataDirPath}/{weightedDataFileBaseName}_bin_{massBinIndexForWeighting}.root",
+                cfg                  = cfg,
+                seed                 = 12345 + massBinIndexForWeighting,  # ensure rejection sampling and generated phase-space data in different mass bins are independent  #TODO allow setting seed externally
+                beamPolInfo          = beamsPolInfo,
+                limitNmbEventsTo     = limitNmbEventsTo,
+              )
+
+            # merge trees with weighted MC data for individual mass bins into single file
+            mergedFilePath  = f"{weightedDataDirPath}/{weightedDataFileBaseName}.root"
+            nmbParallelJobs = 10
+            with timer.timeThis(f"Time to merge ROOT files from all mass bins using hadd with {nmbParallelJobs} parallel jobs"):
+              cmd = f"hadd -f -j {nmbParallelJobs} {mergedFilePath} {weightedDataDirPath}/{weightedDataFileBaseName}_bin_*.root"
+              print(f"Merging ROOT files from all mass bins: '{cmd}'")
+              subprocess.run(cmd, shell = True)
+
+            if reweightMassDistribution:
+              # reweight mass distribution of merged file
+              treeName           = cfg.inputTreeName if weightInputData else cfg.convertedTreeName
+              reweightedFilePath = f"{weightedDataDirPath}/{weightedDataFileBaseName}_reweighted.root"
+              with timer.timeThis(f"Time to reweight mass distribution"):
+                reweightKinDistribution(
+                  dataToWeight    = ROOT.RDataFrame(treeName, mergedFilePath),  # load merged data file created in step above
+                  binning         = massBinningForWeighting,
+                  treeName        = cfg.convertedTreeName,
+                  targetDistrFrom = (
+                    cfg.convertedFilePath(AnalysisConfig.DataType.REAL_DATA, dataPeriod, tBinLabel, beamPolLabel) or ""  # match measured mass distribution
+                    if dataType == AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE
+                    else momentResults  # match acceptance-corrected mass distribution given by H_0(0, 0)
+                  ),
+                  outFilePath     = reweightedFilePath,
+                )
+
+            timer.stop("Total execution time")
+            print(timer.summary)
+
+
 if __name__ == "__main__":
-  RootUtilities.loadBasisFunctionsLibrary()  # initializes OpenMP and loads `cpp/basisFunctions.C`
   ROOT.gROOT.SetBatch(True)
+  RootUtilities.loadBasisFunctionsLibrary()  # initializes OpenMP and loads `cpp/basisFunctions.C`
 
   # declare C++ functions
   ROOT.gInterpreter.Declare(CPP_CODE_FIX_AZIMUTHAL_ANGLE_RANGE)
@@ -83,102 +182,35 @@ if __name__ == "__main__":
   # useIntensityTerms = MomentResult.IntensityTermsType.PARITY_VIOLATING   # include only parity-violating terms
 
   # weight accepted phase-space data in input format for generating kinematic plots in mass bins
-  # dataType                 = AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE
-  # weightInputData          = True
-  # weightedDataFileBaseName = f"phaseSpace_acc_weighted_input_{useIntensityTerms.value}"
-  # weight accepted phase-space data in converted format for input-output studies with acceptance correction
   dataType                 = AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE
-  weightInputData          = False
-  weightedDataFileBaseName = f"phaseSpace_acc_weighted_flat_{useIntensityTerms.value}"
-  # # weight generated phase-space data in converted format for input-output studies without acceptance correction
+  weightInputData          = True
+  # # weight accepted phase-space data in converted format for input-output studies with acceptance correction
+  # dataType                 = AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE
+  # weightInputData          = False
+  # weight generated phase-space data in converted format for input-output studies without acceptance correction
   # dataType                 = AnalysisConfig.DataType.GENERATED_PHASE_SPACE
   # weightInputData          = False
-  # weightedDataFileBaseName = f"phaseSpace_gen_weighted_flat_{useIntensityTerms.value}"
-  # limitNmbEventsTo         = 70000000  # limit number of events to read from input tree
 
   reweightMassDistribution = True
   limitNmbEventsTo         = None  # limit number of events to read from input tree
-  # makeIntensityFcnPlots    = True  # draw intensity function in each mass bin
-  makeIntensityFcnPlots    = False
+  # limitNmbEventsTo         = 70000000  # limit number of events to read from input tree
   massBinningForWeighting  = deepcopy(cfg.massBinning)  # same binning as for moment values
   massBinningForWeighting.nmbBins *= 10  # finer binning than for moment values
   # massBinningForWeighting  = HistAxisBinning(nmbBins = 1, minVal = 0.72, maxVal = 0.76)  # rho(770) mass bin
 
-  print(f"Generating weighted MC for subsystem '{cfg.subsystem}':")
-  for dataPeriod in cfg.dataPeriods:
-    for tBinLabel in cfg.tBinLabels:
-      for beamPolLabel in cfg.beamPolLabels:
-        for maxL in cfg.maxLs:
-          print(f"Generating weighted MC for data period '{dataPeriod}', t bin '{tBinLabel}', beam-polarization orientation '{beamPolLabel}', and L_max = {maxL}")
-          thisSourceFileName = os.path.basename(__file__)
-          # create directory, into which weighted data will be written
-          weightedDataDirPath = f"{cfg.dataDirBasePath}/{dataPeriod}/{tBinLabel}/{cfg.subsystem.pairLabel}/weightedMc.maxL_{maxL}/{beamPolLabel}"
-          Utilities.makeDirPath(weightedDataDirPath)
-          logFilePath = f"{weightedDataDirPath}/{os.path.splitext(thisSourceFileName)[0]}_{weightedDataFileBaseName}.log"
-          print(f"Writing output to log file '{logFilePath}'")
-          with open(logFilePath, "w") as logFile, pipes(stdout = logFile, stderr = STDOUT):  # redirect all output into log file
-            Utilities.printGitInfo()
-            timer = Utilities.Timer()
-            setupPlotStyle()
-            print(f"Using analysis configuration:\n{cfg}")
-            timer.start("Total execution time")
-            momentResultsFilePath = f"{cfg.outFileDirPath(dataPeriod, tBinLabel, beamPolLabel, maxL)}/{cfg.outFileNamePrefix}_moments_phys.pkl"
-            print(f"Reading moments from file '{momentResultsFilePath}'")
-            momentResults = MomentResultsKinematicBinning.loadPickle(momentResultsFilePath)
-            for massBinIndexForWeighting, massBinCenterForWeighting in enumerate(massBinningForWeighting):
-              print(f"Weighting events at mass {massBinCenterForWeighting:.{cfg.massBinning.var.nmbDigits}f} {cfg.massBinning.var.unit}")
-              # find moment result corresponding to mass-bin center
-              massBinIndexForMoments = cfg.massBinning.findBin(massBinCenterForWeighting)
-              assert massBinIndexForMoments is not None, f"Could not find bin for mass value of {massBinCenterForWeighting} {cfg.massBinning.var.unit}"
-              momentResultsForBin = momentResults[massBinIndexForMoments]
-              print(f"Weighting events with intensity function using moment values in mass bin {massBinIndexForMoments} at {momentResultsForBin.binCenters[cfg.massBinning.var]:.{cfg.massBinning.var.nmbDigits}f} {cfg.massBinning.var.unit}")
-              dataFilePath = (
-                cfg.inputFilePath    (dataType, dataPeriod, tBinLabel, beamPolLabel) if weightInputData else
-                cfg.convertedFilePath(dataType, dataPeriod, tBinLabel, beamPolLabel)
-              )
-              treeName   = cfg.inputTreeName if weightInputData else cfg.convertedTreeName
-              dataFormat = cfg.inputDataFormats[dataType] if weightInputData else AnalysisConfig.DataFormat.FLAT
-              print(f"Loading input data of type '{dataType}' with format '{dataFormat}' in tree '{treeName}' from file '{dataFilePath}'")
-              beamsPolInfo = BEAM_POL_INFOS[dataPeriod[:7]][beamPolLabel]
-              weightDataWithIntensityFormula(
-                inputDataDef         = (dataFilePath, treeName, dataFormat),
-                massBinning          = massBinningForWeighting,
-                massBinIndex         = massBinIndexForWeighting,
-                intensityFormula     = momentResultsForBin.intensityFormula(
-                  polarization      = "beamPol" if beamsPolInfo is not None else None,
-                  thetaFormula      = "theta",
-                  phiFormula        = "phi",
-                  PhiFormula        = "Phi",
-                  useIntensityTerms = useIntensityTerms,
-                ),
-                weightedDataFilePath = f"{weightedDataDirPath}/{weightedDataFileBaseName}_bin_{massBinIndexForWeighting}.root",
-                cfg                  = cfg,
-                seed                 = 12345 + massBinIndexForWeighting,  # ensure rejection sampling and generated phase-space data in different mass bins are independent
-                beamPolInfo          = beamsPolInfo,
-                limitNmbEventsTo     = limitNmbEventsTo,
-              )
+  # momentsFileName = "moments_phys.pkl"
+  # weightedDataDirPathSuffix = ""
+  momentsFileName = "moments_phys_shifted.pkl"
+  weightedDataDirPathSuffix = "_shifted"
 
-            # merge trees with weighted MC data for individual mass bins into single file
-            mergedFilePath  = f"{weightedDataDirPath}/{weightedDataFileBaseName}.root"
-            nmbParallelJobs = 10
-            with timer.timeThis(f"Time to merge ROOT files from all mass bins using hadd with {nmbParallelJobs} parallel jobs"):
-              cmd = f"hadd -f -j {nmbParallelJobs} {mergedFilePath} {weightedDataDirPath}/{weightedDataFileBaseName}_bin_*.root"
-              print(f"Merging ROOT files from all mass bins: '{cmd}'")
-              subprocess.run(cmd, shell = True)
-
-            if reweightMassDistribution:
-              # reweight mass distribution of merged file
-              treeName           = cfg.inputTreeName if weightInputData else cfg.convertedTreeName
-              reweightedFilePath = f"{weightedDataDirPath}/{weightedDataFileBaseName}_reweighted.root"
-              with timer.timeThis(f"Time to reweight mass distribution"):
-                reweightKinDistribution(
-                  dataToWeight    = ROOT.RDataFrame(treeName, mergedFilePath),  # load merged data file created in step above
-                  binning         = massBinningForWeighting,
-                  treeName        = cfg.convertedTreeName,
-                  targetDistrFrom = cfg.convertedFilePath(AnalysisConfig.DataType.REAL_DATA, dataPeriod, tBinLabel, beamPolLabel),  # match measured mass distribution
-                  # targetDistrFrom = momentResults,  # match acceptance-corrected mass distribution given by H_0(0, 0)
-                  outFilePath     = reweightedFilePath,
-                )
-
-            timer.stop("Total execution time")
-            print(timer.summary)
+  weightDataWithMoments(
+    cfg                       = cfg,
+    momentsFileName           = momentsFileName,
+    dataType                  = dataType,
+    useIntensityTerms         = useIntensityTerms,
+    weightInputData           = weightInputData,
+    massBinningForWeighting   = massBinningForWeighting,
+    reweightMassDistribution  = reweightMassDistribution,
+    weightedDataDirPathSuffix = weightedDataDirPathSuffix,
+    limitNmbEventsTo          = limitNmbEventsTo,
+  )

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+"""Performs input-output test for moment calculation for linearly polarized photoproduction"""
+
 # equation numbers refer to https://halldweb.jlab.org/doc-private/DocDB/ShowDocument?docid=6124&version=3
 
 
@@ -9,6 +11,7 @@ from collections.abc import (
   Callable,
   Iterable,
 )
+from copy import deepcopy
 import functools
 import numpy as np
 import os
@@ -33,13 +36,20 @@ from moments.MomentCalculator import (
   QnWaveIndex,
 )
 from scripts.calculateMoments import CPP_CODE_IS_IN_EFFICIENCY_HOLES
-from workflow.DataWeightingUtilities import weightDataWithIntensityFormula
-from workflow.AnalysisConfig import AnalysisConfig
+from workflow.DataWeightingUtilities import (
+  CPP_CODE_RDF_RANDOM_NMB_GENERATOR,
+  weightDataWithIntensityFormula,
+)
+from workflow.AnalysisConfig import (
+  BeamPolInfo,
+  BEAM_POL_INFOS,
+  CFG_POLARIZED_PIPI,
+)
 from workflow.PlottingUtilities import (
   drawTF3,
   HistAxisBinning,
   plotComplexMatrix,
-  plotMoments1D,
+  plotMomentsKinVar,
   plotMomentsInBin,
   setupPlotStyle,
 )
@@ -52,17 +62,39 @@ print = functools.partial(print, flush = True)
 
 
 # default TH3 plotting options for angular distributions
-TH3_ANG_NMB_BINS = 25
 TH3_ANG_BINNINGS = (
-  HistAxisBinning(TH3_ANG_NMB_BINS,   -1,   +1),
-  HistAxisBinning(TH3_ANG_NMB_BINS, -180, +180),
-  HistAxisBinning(TH3_ANG_NMB_BINS, -180, +180),
+  HistAxisBinning(25,   -1,   +1),  # cos(theta)
+  HistAxisBinning(24, -180, +180),  # phi [deg]
+  HistAxisBinning(24, -180, +180),  # Phi [deg]
 )
 TH3_ANG_TITLE = ";cos#theta;#phi [deg];#Phi [deg]"
 class Th3PlotKwargsType(TypedDict):
   binnings:  tuple[HistAxisBinning, HistAxisBinning, HistAxisBinning]
   histTitle: str
 TH3_ANG_PLOT_KWARGS: Th3PlotKwargsType = {"histTitle" : TH3_ANG_TITLE, "binnings" : TH3_ANG_BINNINGS}
+
+PARTIAL_WAVE_AMPLITUDES = [  # set of all possible waves up to ell = 2
+  # negative-reflectivity waves
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 0, m =  0), val =  1.0 + 0.0j),  # S_0^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 1, m = -1), val = -0.4 + 0.1j),  # P_-1^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 1, m =  0), val =  0.3 - 0.8j),  # P_0^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 1, m = +1), val = -0.8 + 0.7j),  # P_+1^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = -2), val =  0.1 - 0.4j),  # D_-2^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = -1), val =  0.5 + 0.2j),  # D_-1^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m =  0), val = -0.1 - 0.2j),  # D_ 0^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = +1), val =  0.2 - 0.1j),  # D_+1^-
+  AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = +2), val = -0.2 + 0.3j),  # D_+2^-
+  # positive-reflectivity waves
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 0, m =  0), val =  0.5 + 0.0j),  # S_0^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 1, m = -1), val =  0.5 - 0.1j),  # P_-1^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 1, m =  0), val = -0.8 - 0.3j),  # P_0^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 1, m = +1), val =  0.6 + 0.3j),  # P_+1^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = -2), val =  0.2 + 0.1j),  # D_-2^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = -1), val =  0.2 - 0.3j),  # D_-1^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m =  0), val =  0.1 - 0.2j),  # D_ 0^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = +1), val =  0.2 + 0.5j),  # D_+1^+
+  AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = +2), val = -0.3 - 0.1j),  # D_+2^+
+]
 
 
 def genDataFromIntensityFormula(
@@ -171,7 +203,7 @@ def genData(
   )
 
 
-BIN_CONTENT_3D_FUNCTOR_CPP = """
+CPP_CODE_BIN_CONTENT_3D_FUNCTOR = r"""
 // Functor that returns the bin content of a 3D histogram at the given (x, y, z) point
 class BinContent3DFunctor {
 public:
@@ -202,6 +234,105 @@ public:
 """
 
 
+CPP_CODE_SMEAR_PARTICLE_DIRECTION = r"""
+#include <cmath>
+
+#include "Math/Vector3D.h"
+
+using ROOT::Math::Polar3DVector;
+using ROOT::Math::XYZVector;
+
+
+// Smears the direction of a particle given its polar and azimuthal
+// angles (theta, phi) by Gaussian displacements in the plane tangent
+// to the particle direction and along the directions defined by these
+// angles, i.e. the smearing is independent of the chosen coordinate
+// axes.  The approximation is valid for small displacement angles,
+// where the tangent-plane displacement can be interpreted as a
+// rotation along a great circle.  For large sigmas, the smeared
+// direction should be sampled from a Kent distribution
+// <https://en.wikipedia.org/wiki/Kent_distribution>.  The smeared
+// particle direction is returned as a Polar3DVector.
+Polar3DVector
+smearParticleDirection(
+	const std::size_t slot,
+	const double      theta,              // polar angle of the particle direction [rad]
+	const double      phi,                // azimuthal angle of the particle direction [rad]
+	const double      sigmaThetaTangent,  // standard deviation of the polar angle in the plane transverse to the particle direction [rad]
+	const double      sigmaPhiTangent     // standard deviation of the azimuthal angle in the plane transverse to the particle direction [rad]
+) {
+  const Polar3DVector particleDirectionPolar(1, theta, phi);  // unit vector of the particle direction in polar coordinates
+	const XYZVector particleDirection(particleDirectionPolar);  // unit vector of the particle direction in Cartesian coordinates
+	const XYZVector unitVectorTheta(
+		 std::cos(theta) * std::cos(phi),
+		 std::cos(theta) * std::sin(phi),
+		-std::sin(theta)
+	);  // unit vector along the polar angle direction (theta)
+	const XYZVector unitVectorPhi(
+		-std::sin(phi),
+		 std::cos(phi),
+		 0
+	);  // unit vector along the azimuthal angle direction (phi)
+
+	// throw Gaussian displacements along the theta and phi directions
+  // Note: this assumes that rdfRng is defined and initialized by the calling code
+	const double deltaTheta = rdfRng::gaussian(slot, 0.0, sigmaThetaTangent);
+	const double deltaPhi   = rdfRng::gaussian(slot, 0.0, sigmaPhiTangent);
+
+	const double delta = std::hypot(deltaTheta, deltaPhi);  // total displacement in the tangent plane, interpreted as a rotation angle in radians
+	if (delta <= 1e-15) {
+		return particleDirectionPolar;
+	}
+
+	const XYZVector tangentDirection = (deltaTheta * unitVectorTheta + deltaPhi * unitVectorPhi) / delta;  // unit vector of displacement in the tangent plane
+	// The tangent displacement vector and the particle direction vector
+	// are perpendicular unit vectors and define the plane of rotation
+	// for the displacement angle.  Hence, we can use the two vectors as
+	// coordinate axes to express the rotation by the displacement angle.
+	const XYZVector smearedParticleDirection = std::cos(delta) * particleDirection + std::sin(delta) * tangentDirection;
+	return Polar3DVector(smearedParticleDirection);
+}
+"""
+
+
+def smearAngles(
+  dataToSmear:          ROOT.RDataFrame,
+  sigmaThetaTangent:    float,  # standard deviation of the polar angle in the plane transverse to the particle direction [rad]
+  sigmaPhiTangent:      float,  # standard deviation of the azimuthal angle in the plane transverse to the particle direction [rad]
+  sigmaPhiPolarization: float,  # standard deviation of the polarization plane angle [rad]
+  smearedDataFilePath:  str,
+  treeName:             str,
+  suffixForOrigColumns: str = "",  # if non-empty, original unsmeared angle columns are copied to columns with this suffix, instead of being overwritten
+) -> ROOT.RDataFrame:
+  """Smears the particle direction by Gaussian displacements in the plane transverse to the particle direction and the polarization plane angle by a Gaussian"""
+  print(f"Smearing angles with {sigmaThetaTangent=}, {sigmaPhiTangent=}, {sigmaPhiPolarization=}")
+  originalColumns = list(dataToSmear.GetColumnNames())
+  angleColumnNames = ["theta", "cosTheta", "phi", "phiDeg", "Phi", "PhiDeg"]
+  if suffixForOrigColumns:
+    # copy original angle columns to columns with the given name suffix
+    print(f"Copying unsmeared angle columns {angleColumnNames} to columns with suffix '{suffixForOrigColumns}'")
+    for columnName in angleColumnNames:
+      dataToSmear = dataToSmear.Define(f"{columnName}{suffixForOrigColumns}", columnName)
+  # overwrite original angle columns with smeared values
+  dataToSmear = (
+    dataToSmear.Define("particleDirectionSmeared", f"smearParticleDirection(rdfslot_, theta, phi, {sigmaThetaTangent}, {sigmaPhiTangent})")
+               .Redefine("theta",    "(Double32_t)particleDirectionSmeared.theta()")
+               .Redefine("cosTheta", "(Double32_t)cos(theta)")
+               .Redefine("phi",      "(Double32_t)particleDirectionSmeared.phi()")
+               .Redefine("phiDeg",   "(Double32_t)(phi * TMath::RadToDeg())")
+               # assuming sigmaPhiPolarization << 2 pi and use approximate approach, where Gaussian displacement is wrapped back into [-pi, +pi] range
+               #!NOTE! accurate approach would be to sample from von Mises distribution
+               .Redefine("Phi",     f"(Double32_t)ROOT::Math::VectorUtil::Phi_mpi_pi(rdfRng::gaussian(rdfslot_, Phi, {sigmaPhiPolarization}))")
+               .Redefine("PhiDeg",   "(Double32_t)(Phi * TMath::RadToDeg())")
+               # add no-op filter that just prints a log message when event loop is running
+               .Filter('if (rdfentry_ == 0) { cout << "Running event smearing loop in `smearAngles()`" << endl; } return true;')
+  )
+  columnsToWrite = originalColumns + ([f"{columnName}{suffixForOrigColumns}" for columnName in angleColumnNames] if suffixForOrigColumns else [])
+  print(f"Writing smeared data to file '{smearedDataFilePath}' using columns {columnsToWrite}")
+  dataToSmear.Snapshot(treeName, smearedDataFilePath, columnsToWrite)
+  return ROOT.RDataFrame(treeName, smearedDataFilePath)
+
+
 # taken from https://root-forum.cern.ch/t/can-we-shift-histogram-for-several-channels/12050/2
 #TODO move to more suitable module
 def scaleHistAxes(
@@ -230,45 +361,31 @@ def scaleHistAxes(
 if __name__ == "__main__":
   RootUtilities.loadBasisFunctionsLibrary(enableOpenMp = True)  # initializes OpenMP and loads `cpp/basisFunctions.C`
   ROOT.gROOT.SetBatch(True)
+  nmbThreads = 4
+  # ROOT.EnableImplicitMT(nmbThreads)  # enable multi-threading with the specified number of threads
   setupPlotStyle()
   # ROOT.gStyle.SetOptStat(False)
 
   # set parameters of test case
-  # outputDirPath         = Utilities.makeDirPath("./plotsTestPhotoProd")
-  outputDirPath         = Utilities.makeDirPath("./plotsTestPhotoProd.momentsRd.accFull.phys.holes.maxL_4")
-  # nmbDataEvents         = 1000
-  # nmbAccPsEvents        = 1000000
-  nmbDataEvents         = 10000000
-  nmbAccPsEvents        = 100000000
-  # beamPolarization      = 1.0
-  beamPolarization      = 0.3563  # Fall 2018, PARA_0
-  binVarMass            = KinematicBinningVariable(name = "mass", label = "#it{m}", unit = "GeV/#it{c}^{2}", nmbDigits = 2)
-  massBinning           = HistAxisBinning(nmbBins = 1, minVal = 0.72, maxVal = 0.76, _var = binVarMass)
-  maxL                  = 4  # define maximum L quantum number of moments
-  # maxL                  = 8
-  partialWaveAmplitudes = [  # set of all possible waves up to ell = 2
-    # negative-reflectivity waves
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 0, m =  0), val =  1.0 + 0.0j),  # S_0^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 1, m = -1), val = -0.4 + 0.1j),  # P_-1^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 1, m =  0), val =  0.3 - 0.8j),  # P_0^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 1, m = +1), val = -0.8 + 0.7j),  # P_+1^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = -2), val =  0.1 - 0.4j),  # D_-2^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = -1), val =  0.5 + 0.2j),  # D_-1^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m =  0), val = -0.1 - 0.2j),  # D_ 0^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = +1), val =  0.2 - 0.1j),  # D_+1^-
-    AmplitudeValue(QnWaveIndex(refl = -1, l = 2, m = +2), val = -0.2 + 0.3j),  # D_+2^-
-    # positive-reflectivity waves
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 0, m =  0), val =  0.5 + 0.0j),  # S_0^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 1, m = -1), val =  0.5 - 0.1j),  # P_-1^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 1, m =  0), val = -0.8 - 0.3j),  # P_0^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 1, m = +1), val =  0.6 + 0.3j),  # P_+1^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = -2), val =  0.2 + 0.1j),  # D_-2^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = -1), val =  0.2 - 0.3j),  # D_-1^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m =  0), val =  0.1 - 0.2j),  # D_ 0^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = +1), val =  0.2 + 0.5j),  # D_+1^+
-    AmplitudeValue(QnWaveIndex(refl = +1, l = 2, m = +2), val = -0.3 - 0.1j),  # D_+2^+
-  ]
-  amplitudeSet = AmplitudeSet(partialWaveAmplitudes)
+  cfg                       = deepcopy(CFG_POLARIZED_PIPI)  # perform analysis of polarized gamma p -> (pi+ pi-) p data
+  # maxL                      = 4  # define maximum L quantum number of moments
+  maxL                      = 6
+  # maxL                      = (6, 12)
+  # maxL                      = 8
+  outputDirPath             = Utilities.makeDirPath("./plots/testPhotoProd.maxL_6")
+  # nmbDataEvents             = 1000
+  # nmbAccPsEvents            = 100000
+  nmbDataEvents             = 10000000
+  nmbAccPsEvents            = 100000000
+  beamPolInfo: BeamPolInfo  = BEAM_POL_INFOS["2017_01"]["PARA_0"]
+  binVarMass                = KinematicBinningVariable(name = "mass", label = "#it{m}", unit = "GeV/#it{c}^{2}", nmbDigits = 2)
+  massBinning               = HistAxisBinning(nmbBins = 1, minVal = 0.72, maxVal = 0.76, _var = binVarMass)  # single bin at rho(770) peak position
+  momentResultsMassBinIndex = 3  # index of the mass bin in the moment results
+  generateDataFromPwa       = False  # is set to `False`, data are generated from moments
+  simulateResolution        = True  # if True, particle directions and polarization-plane angle are smeared bhy Gaussians
+  sigmaThetaTangent         = 0.2  # standard deviation of the polar angle in the plane transverse to the particle direction [rad]
+  sigmaPhiTangent           = 0.2  # standard deviation of the azimuthal angle in the plane transverse to the particle direction [rad]
+  sigmaPhiPolarization      = 0.2  # standard deviation of the polarization-plane angle [rad]
 
   # redirect all console output below into log file
   thisSourceFileName = os.path.basename(__file__)
@@ -277,14 +394,18 @@ if __name__ == "__main__":
   with open(logFilePath, "w") as logFile, pipes(stdout = logFile, stderr = STDOUT):
     Utilities.printGitInfo()
     timer = Utilities.Timer()
-    ROOT.gInterpreter.Declare(BIN_CONTENT_3D_FUNCTOR_CPP)
+    ROOT.gInterpreter.Declare(CPP_CODE_BIN_CONTENT_3D_FUNCTOR)
     ROOT.gInterpreter.Declare(CPP_CODE_IS_IN_EFFICIENCY_HOLES)
-    ROOT.gRandom.SetSeed(1234567890)
+    ROOT.gInterpreter.Declare(CPP_CODE_RDF_RANDOM_NMB_GENERATOR)
+    ROOT.rdfRng.initialize(1234567890)
+    ROOT.gInterpreter.Declare(CPP_CODE_SMEAR_PARTICLE_DIRECTION)
     threadController = threadpoolctl.ThreadpoolController()  # at this point all multi-threading libraries must be loaded
     print(f"Initial state of ThreadpoolController before setting number of threads\n{threadController.info()}")
-    with threadController.limit(limits = 4):
+    with threadController.limit(limits = nmbThreads):
       print(f"State of ThreadpoolController after setting number of threads\n{threadController.info()}")
       timer.start("Total execution time")
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
       xVar = "cosTheta"
       yVar = "phiDeg"
@@ -295,8 +416,8 @@ if __name__ == "__main__":
       # efficiencyFormula = f"(1.5 - {xVar} * {xVar}) * (1.5 - {yVar} * {yVar} / (180 * 180)) * (1.5 - {zVar} * {zVar} / (180 * 180)) / pow(1.5, 3)"  # acc_1; even in all variables
       # efficiencyFormula = f"(0.75 + 0.25 * {xVar}) * (0.75 + 0.25 * ({yVar} / 180)) * (0.75 + 0.25 * ({zVar} / 180))"  # acc_2; odd in all variables
       # efficiencyFormula = f"(0.6 + 0.4 * {xVar}) * (0.6 + 0.4 * ({yVar} / 180)) * (0.6 + 0.4 * ({zVar} / 180))"  # acc_3; odd in all variables
-      accPsHistNameGen = "accPs3D"  # accFull
-      # accPsHistNameGen = "accPs3D_even"  # accEven
+      accPsHistNameGen = "accPs3D"  # full 3D acceptance histogram
+      # accPsHistNameGen = "accPs3D_even"  # phi_HF-even component of the 3D acceptance histogram
       accPsFilePathGen = f"./data/PiPi/{accPsHistNameGen}.root"
       accPsFileGen = ROOT.TFile.Open(accPsFilePathGen, "READ")
       accPSHistGen = accPsFileGen[accPsHistNameGen]
@@ -306,8 +427,8 @@ if __name__ == "__main__":
       efficiencyFormula = f"(1 / {accPSHistGen.GetMaximum()}) * PyVars::accPSHistGenFunctor({xVar}, {yVar}, {zVar})"
 
       # define holes in efficiency when generating data
-      # efficiencyHoleGen = ""  # do not punch hole
-      efficiencyHoleGen = f"!isInEfficiencyHoles({xVar}, {yVar})"  # holes
+      efficiencyHoleGen = ""  # do not punch hole
+      # efficiencyHoleGen = f"!isInEfficiencyHoles({xVar}, {yVar})"  # holes
       # efficiencyHoleGen = f"!((0.3 < {xVar} && {xVar} < 0.7) && (-180 < {yVar} && {yVar} < -120))"  # small hole
       # efficiencyHoleGen = "!(" \
       #   f"   ((-0.9 < {xVar} && {xVar} < -0.2) && ( -30 < {yVar} && {yVar} <  +30))" \
@@ -373,13 +494,21 @@ if __name__ == "__main__":
       if efficiencyFormulaDetune:
         efficiencyFormulaReco = f"(({efficiencyFormulaReco}) + ({efficiencyFormulaDetune}))"
       nmbOpenMpThreads = ROOT.getNmbOpenMpThreads()
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
-      # calculate true moment values and generate data
+      # calculate or load true moment values and generate data
       t = timer.start("Time to generate MC data")
-      # HTruth: MomentResult = amplitudeSet.photoProdMomentResult(maxL, normalize = False)
-      momentResultsFilePath = f"./plots/PiPiPol/2018_08/tbin_0.1_0.2/PARA_0.maxL_{maxL}/unnorm_moments_phys.pkl"
-      print(f"Reading moments from file '{momentResultsFilePath}'")
-      HTruth = MomentResultsKinematicBinning.loadPickle(momentResultsFilePath)[11]  # pick [0.72, 0.76] GeV bin
+      HTruth: MomentResult | None = None
+      dataIntensity: ROOT.RDataFrame | None = None
+      if generateDataFromPwa:
+        print(f"Using PWA amplitudes to generate MC data")
+        amplitudeSet = AmplitudeSet(PARTIAL_WAVE_AMPLITUDES)
+        HTruth = amplitudeSet.photoProdMomentResult(maxL, normalize = False)
+      else:
+        momentResultsFilePath = f"plots/PiPiPol/2017_01_ver05/tbin_0.100_0.114/PARA_0.maxL_6/unnorm_moments_phys_shifted.pkl"
+        print(f"Using moments from file '{momentResultsFilePath}' to generate MC data")
+        HTruth = MomentResultsKinematicBinning.loadPickle(momentResultsFilePath)[momentResultsMassBinIndex]  # pick [0.72, 0.76] GeV bin
       if True:
       # if False:
         # set all unphysical parts of moment values to zero
@@ -391,14 +520,14 @@ if __name__ == "__main__":
             HTruth._valsFlatIndex[flatIndex] = 1j * HTruth._valsFlatIndex[flatIndex].imag
           else:
             raise ValueError(f"Unexpected moment index in {qnIndex=}")
-      print(f"True moment values\n{HTruth}")
+      print(f"Generating {nmbDataEvents} data events from true moment values for bin {HTruth.binCenters}\n{HTruth}")
       # if True:
       if False:
         # generate data by randomly drawing from the product of the intensity
         # function defined by MomentResult and the efficiency function
         dataIntensity = genData(
           nmbEvents         = nmbDataEvents,
-          polarization      = beamPolarization,
+          polarization      = beamPolInfo.pol,
           # inputData         = amplitudeSet,  # must yield the same intensity distribution as MomentResult
           inputData         = HTruth,
           outFileBasePath   = f"{outputDirPath}/data",
@@ -409,26 +538,46 @@ if __name__ == "__main__":
         # generate data using rejection sampling from a phase-space
         # sample with weights given by intensity and efficiency formula
         intensityFormula = HTruth.intensityFormula(
-          polarization      = beamPolarization,
+          polarization      = beamPolInfo.pol,
           thetaFormula      = "theta",
           phiFormula        = "phi",
           PhiFormula        = "Phi",
           useIntensityTerms = MomentResult.IntensityTermsType.ALL,
         )
+        # weight phase-space distribution with the product of intensity and efficiency formulas
         dataIntensity = weightDataWithIntensityFormula(
-          inputDataDef         = nmbDataEvents,
+          inputDataDef         = nmbDataEvents,  #!NOTE! this is the number of phase-space events used to generate data sample
           massBinning          = massBinning,
           massBinIndex         = 0,
           intensityFormula     = f"({intensityFormula}) * ({efficiencyFormulaGen})",
           weightedDataFilePath = f"{outputDirPath}/data.root",
-          cfg                  = AnalysisConfig(convertedTreeName = "data", polarization = beamPolarization),  #TODO fix
+          cfg                  = cfg,
           seed                 = 1234567890,
+          beamPolInfo          = beamPolInfo,
         )
       t.stop()
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
+      # simulate resolution effects by smearing angles of generated data
+      if simulateResolution:
+        t = timer.start("Time to smear angles of generated data")
+        print("Smearing angles of generated data")
+        dataIntensity = smearAngles(
+          dataToSmear          = dataIntensity,
+          sigmaThetaTangent    = sigmaThetaTangent,
+          sigmaPhiTangent      = sigmaPhiTangent,
+          sigmaPhiPolarization = sigmaPhiPolarization,
+          smearedDataFilePath  = f"{outputDirPath}/data_smeared.root",
+          treeName             = cfg.convertedTreeName,
+        )
+        t.stop()
+        ROOT.gROOT.GetListOfFiles().Print()
+        Utilities.printResourceUsage()
+
+      # plot intensity and efficiency functions used to generate data
       if True:
       # if False:
-        # plot intensity and efficiency functions used to generate data
         #!NOTE! this does not work well for histogram-based efficiencies because binning used in plotting is coarser than histogram binning
         #       to fix this plotting should use the same binning and then a Rebin3D has to be applied
         for label, formula in {
@@ -444,10 +593,13 @@ if __name__ == "__main__":
             formula = formula.replace(old, new)
           fcn = ROOT.TF3(label, formula, -1, +1, -180, +180, -180, +180)
           drawTF3(fcn, **TH3_ANG_PLOT_KWARGS, outFilePath = f"{outputDirPath}/{label}.pdf")
-      # raise SystemExit("STOP")
+        ROOT.gROOT.GetListOfFiles().Print()
+        Utilities.printResourceUsage()
 
       # generate accepted phase-space data
+      print(f"Generating {nmbAccPsEvents} accepted phase-space events")
       t = timer.start("Time to generate phase-space MC data")
+      dataAccPs: ROOT.RDataFrame | None = None
       if False:
         dataAccPs = genDataFromIntensityFormula(
           nmbEvents        = nmbAccPsEvents,
@@ -456,16 +608,35 @@ if __name__ == "__main__":
           regenerateData   = False,
         )
       else:
+        # weight phase-space distribution with the efficiency formula
         dataAccPs = weightDataWithIntensityFormula(
-          inputDataDef         = nmbAccPsEvents,
+          inputDataDef         = nmbAccPsEvents,  #!NOTE! this is the number of phase-space events used to generate accepted phase-space sample
           massBinning          = massBinning,
           massBinIndex         = 0,
           intensityFormula     = efficiencyFormulaReco,
           weightedDataFilePath = f"{outputDirPath}/acceptedPhaseSpace.root",
-          cfg                  = AnalysisConfig(convertedTreeName = "data", polarization = beamPolarization),  #TODO fix
+          cfg                  = cfg,
           seed                 = 1234567890,
+          beamPolInfo          = beamPolInfo,
         )
       t.stop()
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
+      if simulateResolution:
+        t = timer.start("Time to smear angles of accepted phase-space data")
+        print("Smearing angles of accepted phase-space data")
+        dataAccPs = smearAngles(
+          dataToSmear          = dataAccPs,
+          sigmaThetaTangent    = sigmaThetaTangent,
+          sigmaPhiTangent      = sigmaPhiTangent,
+          sigmaPhiPolarization = sigmaPhiPolarization,
+          smearedDataFilePath  = f"{outputDirPath}/acceptedPhaseSpace_smeared.root",
+          treeName             = cfg.convertedTreeName,
+          suffixForOrigColumns = "_thrown",
+        )
+        t.stop()
+        ROOT.gROOT.GetListOfFiles().Print()
+        Utilities.printResourceUsage()
 
       # plot data and accepted phase-space data
       for data in (dataIntensity, dataAccPs):
@@ -499,9 +670,10 @@ if __name__ == "__main__":
             hist.Draw("BOX2Z")
           canv.SaveAs(f"{outputDirPath}/{hist.GetName()}.pdf")
           canv.SaveAs(f"{outputDirPath}/{hist.GetName()}.root")
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
       # setup moment calculator
-      momentIndices = MomentIndices(maxL)
       momentsInBins:      list[MomentCalculator] = []
       momentsInBinsTruth: list[MomentCalculator] = []
       for massBinCenter in massBinning:
@@ -509,33 +681,41 @@ if __name__ == "__main__":
         dataSet = DataSet(
           data           = dataIntensity,
           phaseSpaceData = dataAccPs,
-          nmbGenEvents   = nmbAccPsEvents,
-          polarization   = beamPolarization
-        )  #TODO nmbPsMcEvents is not correct number to normalize integral matrix
+          nmbGenEvents   = nmbAccPsEvents,  #TODO nmbAccPsEvents is not correct number to normalize integral matrix
+          polarization   = beamPolInfo.pol
+        )
         momentsInBins.append(
           MomentCalculator(
-            indicesMeas          = momentIndices,
-            indicesPhys          = momentIndices,
+            indicesMeas          = MomentIndices(maxL if isinstance(maxL, int) else maxL[1]),
+            indicesPhys          = MomentIndices(maxL if isinstance(maxL, int) else maxL[0]),
             dataSet              = dataSet,
             integralFileBaseName = f"{outputDirPath}/integralMatrix",
             binCenters           = {binVarMass : massBinCenter},
           )
         )
       moments = MomentCalculatorsKinematicBinning(momentsInBins)
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
       # calculate integral matrices
       t = timer.start(f"Time to calculate integral matrices using {nmbOpenMpThreads} OpenMP threads")
-      moments.calculateIntegralMatrices(forceCalculation = False)
+      moments.calculateIntegralMatrices(forceCalculation = True)
       # print acceptance integral matrix for first kinematic bin
       print(f"Acceptance integral matrix for first bin\n{moments[0].integralMatrix}")
-      eigenVals, _ = moments[0].integralMatrix.eigenDecomp
-      print(f"Eigenvalues of acceptance integral matrix for first bin\n{np.sort(eigenVals)}")
+      if isinstance(maxL, int):
+        eigenVals, _ = moments[0].integralMatrix.eigenDecomp
+        print(f"Eigenvalues of acceptance integral matrix for first bin\n{np.sort(eigenVals)}")
       # plot acceptance integral matrices for all kinematic bins
       for HData in moments:
         label = binLabel(HData)
-        plotComplexMatrix(moments[0].integralMatrix.matrixNormalized, pdfFileNamePrefix = f"{outputDirPath}/I_acc_{label}")
-        plotComplexMatrix(moments[0].integralMatrix.inverse,          pdfFileNamePrefix = f"{outputDirPath}/I_inv_{label}")
+        if isinstance(maxL, int):
+          plotComplexMatrix(moments[0].integralMatrix.matrixNormalized, pdfFileNamePrefix = f"{outputDirPath}/I_acc_norm_{label}")
+        else:
+          plotComplexMatrix(moments[0].integralMatrix.matrix, pdfFileNamePrefix = f"{outputDirPath}/I_acc_{label}")
+        plotComplexMatrix(moments[0].integralMatrix.inverse, pdfFileNamePrefix = f"{outputDirPath}/I_inv_{label}")
       t.stop()
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
       # calculate moments from data
       t = timer.start(f"Time to calculate moments using {nmbOpenMpThreads} OpenMP threads")
@@ -543,6 +723,8 @@ if __name__ == "__main__":
       # print all moments for first kinematic bin
       print(f"Measured moments:\n{moments[0].HMeas}")
       print(f"Physical moments:\n{moments[0].HPhys}")
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()
 
       # plot moments in each kinematic bin
       ROOT.gStyle.SetOptStat(False)
@@ -558,8 +740,8 @@ if __name__ == "__main__":
         )
       if False:
         # plot kinematic dependences of all moments #TODO normalize H_0(0, 0) to total number of events
-        for qnIndex in momentIndices.qnIndices:
-          plotMoments1D(
+        for qnIndex in momentResultsPhys[0].indices.qnIndices:
+          plotMomentsKinVar(
             momentResults     = momentResultsPhys,
             qnIndex           = qnIndex,
             binning           = massBinning,
@@ -572,3 +754,5 @@ if __name__ == "__main__":
 
       timer.stop("Total execution time")
       print(timer.summary)
+      ROOT.gROOT.GetListOfFiles().Print()
+      Utilities.printResourceUsage()

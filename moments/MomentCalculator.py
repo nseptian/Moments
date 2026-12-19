@@ -7,6 +7,7 @@ from __future__ import annotations
 import bidict as bd
 from concurrent.futures import ProcessPoolExecutor
 import copy
+import ctypes
 import dataclasses
 from dataclasses import (
   dataclass,
@@ -21,12 +22,14 @@ import numpy as np
 import nptyping as npt
 import os
 import pickle
+import scipy.stats
 import textwrap
 from typing import (
   Any,
   ClassVar,
   overload,
 )
+from typing_extensions import TypeAlias
 from collections.abc import (
   Sequence,
   Iterator,
@@ -38,9 +41,49 @@ from iminuit.typing import Cost
 import spherical
 import ROOT
 
+from .ComplexRepresentationUtilities import (
+  augmentedMatrixFromDirectAndComplementary,
+  augmentedCovMatrixFromMinimalCov,
+  augmentedVectorFromComplex,
+  compositeCovMatrixFromMinimalCov,
+  compositeVectorFromComplex,
+  hermitianAndPseudoCovMatricesFromMinimalCov,
+  minimalCovMatricesFromAugmentedCov,
+  minimalCovMatricesFromCompositeCov,
+)
+
 
 # always flush print() to reduce garbling of log files due to buffering
 print = functools.partial(print, flush = True)
+
+
+#!NOTE! np.asarray() is highly inefficient for std::vector<std::complex<double>>
+@dataclass
+class ComplexVectorNumPyView:
+  """Provides a zero-copy view of a std::vector<std::complex<double>>
+  as a NumPy array and ensures that the vector stays alive while the
+  array is used."""
+  vectorComplex: ROOT.std.vector["std::complex<double>"]
+  _array: npt.NDArray[npt.Shape["N"], npt.Complex128] = field(init = False, repr = False)
+
+  def __post_init__(self) -> None:
+    size = int(self.vectorComplex.size())
+    if size == 0:
+      self._array = np.empty(0, dtype = npt.Complex128)
+      return
+    buffer_type = ctypes.c_double * (2 * size)  # std::complex<double> occupies two doubles
+    address = int(ROOT.addressof(self.vectorComplex[0]))  # address of data block of vector is address of its first element
+    buffer = buffer_type.from_address(address)
+    self._array = np.ctypeslib.as_array(buffer).view(npt.Complex128)
+
+  @property
+  def array(self) -> npt.NDArray[npt.Shape["N"], npt.Complex128]:
+    return self._array
+
+  def __array__(self, dtype = None):
+    if dtype is None:
+      return self._array
+    return self._array.astype(dtype, copy = False)
 
 
 @functools.cache
@@ -256,17 +299,20 @@ class AmplitudeSet:
 
   def photoProdMomentResult(
     self,
-    maxL:                int,  # maximum L quantum number of moments
-    normalize:           bool | float = True,   # if set to true, moment values are normalized to H_0(0, 0)
-                                                # if set to # of events, moments are normalized such that H_0(0, 0) = # of events
-    printMomentFormulas: bool         = False,  # if set formulas for calculation of moments in terms of spin-density matrix elements are printed
-    binCenters:          dict[KinematicBinningVariable, float] = {}  # center values of variables that define kinematic bin of `MomentResult`
+    maxL:                int | tuple[int, int],  # if int: maximum L of physical and measured moments; if tuple: (max L of physical moments, max L of measured moments)
+    normalize:           bool | float = True,    # if set to true, moment values are normalized to H_0(0, 0)
+                                                 # if set to # of events, moments are normalized such that H_0(0, 0) = # of events
+    printMomentFormulas: bool         = False,   # if set formulas for calculation of moments in terms of spin-density matrix elements are printed
+    binCenters:          dict[KinematicBinningVariable, float] | None = None,  # center values of variables that define kinematic bin of `MomentResult`
   ) -> MomentResult:
     """Returns moments calculated from partial-wave amplitudes assuming rank-1 spin-density matrix; since they are 0 the moments H_2(L, 0) are omitted"""
-    momentIndices = MomentIndices(maxL, polarized = self.polarized)
-    momentsFlatIndex = np.zeros((len(momentIndices), ), dtype = np.complex128)
+    if binCenters is None:
+      binCenters = {}
+    maxLPhys = maxL if isinstance(maxL, int) else maxL[0]  # maximum L for physical moments
+    momentIndices = MomentIndices(maxLPhys, polarized = self.polarized)
+    momentsFlatIndex = np.zeros((len(momentIndices), ), dtype = npt.Complex128)
     norm: float = 1.0
-    for L in range(maxL + 1):
+    for L in range(maxLPhys + 1):
       for M in range(L + 1):
         # get all moments for given (L, M)
         moments: list[complex] = list(self.photoProdMoments(L, M, printMomentFormulas))
@@ -489,15 +535,49 @@ class KinematicBinningVariable:
     return f"{self.label} [{self.unit}]"
 
 
-def getStdVectorFromRdfColumn(
+stdVectorDoubleType:          TypeAlias = ROOT.std.vector["double"]
+stdVectorDoubleResultPtrType: TypeAlias = ROOT.RDF.RResultPtr[stdVectorDoubleType]
+
+def getStdVectorResultPtrFromRdfColumn(
   data:       ROOT.RDataFrame,
   columnName: str,
-) -> ROOT.std.vector["double"]:
-  """Returns given column of `RDataFrame` as `std::vector<double>`"""
+) -> stdVectorDoubleResultPtrType:
+  """Returns given column of `RDataFrame` as `ROOT.RResultPtr[ROOT.std.vector["double"]]`"""
   columnType = data.GetColumnType(columnName)
   assert columnType in ("double", "Double_t"), \
     f"Data column '{columnName}' must be of type 'double', 'Double_t', or 'Double32_t' but is of type '{columnType}'"
-  return ROOT.std.vector["double"](data.AsNumpy(columns = [columnName, ])[columnName])  #TODO check whether the conversion to std::vector could be made zero-copy
+  return data.Take["double"](columnName)  # book lazy action
+
+
+@dataclass
+class InputData:
+  """Container for data for moment calculations read from an input RDataFrame"""
+  beamPol:       float | stdVectorDoubleType                       # beam polarization; 0.0 means unpolarized
+  thetas:        stdVectorDoubleType                               # reconstructed θ; used for basis functions for measured moments
+  phis:          stdVectorDoubleType                               # reconstructed φ; used for basis functions for measured moments
+  Phis:          stdVectorDoubleType                               # reconstructed Φ; used for basis functions for measured moments; vector of zeros for unpolarized production
+  _thetasThrown: stdVectorDoubleType | None                        # thrown θ; used for basis functions for physical moments; `None` if no thrown columns in input data
+  _phisThrown:   stdVectorDoubleType | None                        # thrown φ; used for basis functions for physical moments; `None` if no thrown columns in input data
+  _PhisThrown:   stdVectorDoubleType | None                        # thrown Φ; used for basis functions for physical moments; `None` if no thrown columns in input data
+  eventWeights:  npt.NDArray[npt.Shape["nmbEvents"], npt.Float64]  # event weights; all ones if no "eventWeight" column in input data
+
+  @property
+  def thetasThrown(self) -> stdVectorDoubleType:
+    """Returns reconstructed values if thrown values are not available"""
+    return self._thetasThrown if self._thetasThrown is not None else self.thetas
+
+  @property
+  def phisThrown(self) -> stdVectorDoubleType:
+    """Returns reconstructed values if thrown values are not available"""
+    return self._phisThrown if self._phisThrown is not None else self.phis
+
+  @property
+  def PhisThrown(self) -> stdVectorDoubleType:
+    """Returns reconstructed values if thrown values are not available"""
+    return self._PhisThrown if self._PhisThrown is not None else self.Phis
+
+  #TODO add function that returns memory consumption of self
+  #TODO add function that returns number of events in self
 
 
 def readInputData(
@@ -505,68 +585,91 @@ def readInputData(
   data:              ROOT.RDataFrame,
   flipSignOfWeights: bool = False,  # if set, weights of real-data event are sign-flipped
   weightColumn:      str | None = None,  # column name with event weights; if None, checks for weightColumn, weightASBS, or eventWeight
-) -> tuple[
-  float | ROOT.std.vector["double"] | None,         # beam polarization
-  ROOT.std.vector["double"],                        # theta values
-  ROOT.std.vector["double"],                        # phi values
-  ROOT.std.vector["double"],                        # Phi values
-  npt.NDArray[npt.Shape["nmbEvents"], npt.Float64]  # event weights
-]:
+) -> InputData:
   """Reads input data needed to calculate moments or acceptance integral matrix from given `RDataFrame`"""
+  # book reconstructed angular data as lazy actions; are triggered below
+  if polarization is None:
+    print("Reading values of decay angles from 'theta' and 'phi'")
+  else:
+    print("Reading values of reconstructed angles from 'theta', 'phi', and 'Phi' columns")
+  thetas: stdVectorDoubleResultPtrType        = getStdVectorResultPtrFromRdfColumn(data = data, columnName = "theta")
+  phis:   stdVectorDoubleResultPtrType        = getStdVectorResultPtrFromRdfColumn(data = data, columnName = "phi")
+  Phis:   stdVectorDoubleResultPtrType | None = getStdVectorResultPtrFromRdfColumn(data = data, columnName = "Phi") if polarization is not None else None
+  # book thrown angular data as lazy actions, if columns are available; are triggered below
+  dataColNames = data.GetColumnNames()
+  thrownColNames = ["theta_thrown", "phi_thrown"] + (["Phi_thrown"] if polarization is not None else [])
+  hasThrownColumns = all(colName in dataColNames for colName in thrownColNames)
+  thetasThrown: stdVectorDoubleResultPtrType | None = None
+  phisThrown:   stdVectorDoubleResultPtrType | None = None
+  PhisThrown:   stdVectorDoubleResultPtrType | None = None
+  if hasThrownColumns:
+    print(f"Reading values of thrown angles from {thrownColNames} columns; will be used for resolution correction")
+    thetasThrown = getStdVectorResultPtrFromRdfColumn(data = data, columnName = "theta_thrown")
+    phisThrown   = getStdVectorResultPtrFromRdfColumn(data = data, columnName = "phi_thrown")
+    if polarization is not None:
+      PhisThrown = getStdVectorResultPtrFromRdfColumn(data = data, columnName = "Phi_thrown")
   # get photon-beam polarization
-  beamPol: float | ROOT.std.vector["double"] | None = None
+  beamPol: float | stdVectorDoubleResultPtrType
   if polarization is None:
     # unpolarized case
     print("Setting beam polarization to 0 for unpolarized production")
     beamPol = 0.0  # for unpolarized production the basis functions are independent of beamPol; set value to zero
   elif isinstance(polarization, str):
     # polarized case: read polarization value from column of ROOT tree
-    assert polarization in data.GetColumnNames(), f"No '{polarization}' column found in data"
+    assert polarization in dataColNames, f"No '{polarization}' column found in data"
     print(f"Reading photon-beam polarization from '{polarization}' column")
-    beamPol = getStdVectorFromRdfColumn(data = data, columnName = polarization)
+    beamPol = getStdVectorResultPtrFromRdfColumn(data = data, columnName = polarization)
   elif isinstance(polarization, float):
-    # polarized case: use given polarization value for whole data set
+    # polarized case: use given constant polarization value for whole data set
     beamPol = polarization
     print(f"Using photon-beam polarization of {beamPol}")
   else:
     raise TypeError(f"Invalid type of `polarization` argument: {type(polarization)}; expected float, str, or None")
-  # get input data as std::vectors
-  if polarization is None:
-    print("Reading values of decay angles from 'theta' and 'phi'")
-  else:
-    print("Reading values of decay angles from 'theta', 'phi', and 'Phi' columns")
-  thetas = getStdVectorFromRdfColumn(data = data, columnName = "theta")
-  phis   = getStdVectorFromRdfColumn(data = data, columnName = "phi")
-  Phis   = getStdVectorFromRdfColumn(data = data, columnName = "Phi") if polarization is not None else \
-    ROOT.std.vector["double"](np.zeros(len(thetas), dtype = np.float64))  # for unpolarized production the basis functions are independent of Phi; set values to zero
-  print(f"Input data column: type = {type(thetas)}; length = {thetas.size()}; value type = {thetas.value_type}")
-  nmbEvents = thetas.size()
-  assert thetas.size() == phis.size() == Phis.size(), (
-    f"Not all std::vectors with input data have the correct size. Expected {nmbEvents} but got theta: {thetas.size()}, phi: {phis.size()}, and Phi: {Phis.size()}")
-
-  # get event weights
-  eventWeights: npt.NDArray[npt.Shape["nmbEvents"], npt.Float64] = np.empty(nmbEvents, dtype = np.float64)
-  weightColToUse = None
-  if weightColumn is not None and weightColumn in data.GetColumnNames():
+  # get event weights as NumPy array
+  eventWeights: npt.NDArray[npt.Shape["nmbEvents"], npt.Float64] | None = None
+  weightColToUse: str | None = None
+  if weightColumn is not None and weightColumn in dataColNames:
     weightColToUse = weightColumn
-  elif "weightASBS" in data.GetColumnNames():
+  elif "weightASBS" in dataColNames:
     weightColToUse = "weightASBS"
-  elif "eventWeight" in data.GetColumnNames():
+  elif "eventWeight" in dataColNames:
     weightColToUse = "eventWeight"
-
   if weightColToUse is not None:
     print(f"Applying weights from '{weightColToUse}' column")
     #!NOTE! event weights must be normalized such that sum_i event_i = number of background-subtracted events (see Eq. (63))
-    eventWeights = data.AsNumpy(columns = [weightColToUse])[weightColToUse]
-    assert eventWeights.shape == (nmbEvents, ), f"NumPy array with event weights does not have the correct shape. Expected ({nmbEvents}, ) but got {eventWeights.shape}"
+    eventWeights = data.AsNumpy(columns = [weightColToUse])[weightColToUse]  #!NOTE! this triggers the event loop of `data` and fills all `std::vector`s with column data
     if flipSignOfWeights:
       print("Inverting sign of event weights")
       eventWeights = -eventWeights
-  else:
-    # all events have weight 1
-    eventWeights = np.ones(nmbEvents, dtype = np.float64)
-
-  return beamPol, thetas, phis, Phis, eventWeights
+  # perform size consistency check for all input data
+  #TODO move this code into InputData class constructor
+  nmbEvents = thetas.GetValue().size()
+  print(f"Input data column 'theta': type = {type(thetas.GetValue())}; length = {nmbEvents}; value type = {thetas.GetValue().value_type}")
+  assert all(colData.GetValue().size() == nmbEvents for colData in (phis, Phis, beamPol, thetasThrown, phisThrown, PhisThrown) if isinstance(colData, stdVectorDoubleResultPtrType)), \
+    f"`std::vectors` from `RDataFrame` columns have inconsistent sizes. Expected {nmbEvents} but got {thetas.GetValue().size()=}, {phis.GetValue().size()=}" \
+    + (f", {Phis.GetValue().size()=}"         if isinstance(Phis,         stdVectorDoubleResultPtrType) else "") \
+    + (f", {beamPol.GetValue().size()=}"      if isinstance(beamPol,      stdVectorDoubleResultPtrType) else "") \
+    + (f", {thetasThrown.GetValue().size()=}" if isinstance(thetasThrown, stdVectorDoubleResultPtrType) else "") \
+    + (f", {phisThrown.GetValue().size()=}"   if isinstance(phisThrown,   stdVectorDoubleResultPtrType) else "") \
+    + (f", {PhisThrown.GetValue().size()=}"   if isinstance(PhisThrown,   stdVectorDoubleResultPtrType) else "")
+  if eventWeights is not None:
+    assert eventWeights.shape == (nmbEvents, ), f"NumPy array with event weights does not have the correct shape. Expected ({nmbEvents}, ) but got {eventWeights.shape}"
+  # report memory usage
+  sizeOfDouble = 8  # [byte]
+  nmbDoubleArrays = 5 if isinstance(polarization, str) else 4
+  if hasThrownColumns:
+    nmbDoubleArrays += 3 if polarization is not None else 2
+  print(f"Memory usage of input data: {nmbDoubleArrays * nmbEvents * sizeOfDouble / 1024**2:.2f} MByte")
+  return InputData(
+    beamPol       = beamPol.GetValue()      if isinstance(beamPol,      stdVectorDoubleResultPtrType) else beamPol,
+    thetas        = thetas.GetValue(),
+    phis          = phis.GetValue(),
+    Phis          = Phis.GetValue()         if isinstance(Phis,         stdVectorDoubleResultPtrType) else stdVectorDoubleType(np.zeros(nmbEvents, dtype = npt.Float64)),  # for unpolarized production the basis functions are independent of Phi; set values to zero
+    _thetasThrown = thetasThrown.GetValue() if isinstance(thetasThrown, stdVectorDoubleResultPtrType) else None,
+    _phisThrown   = phisThrown.GetValue()   if isinstance(phisThrown,   stdVectorDoubleResultPtrType) else None,
+    _PhisThrown   = PhisThrown.GetValue()   if isinstance(PhisThrown,   stdVectorDoubleResultPtrType) else None,
+    eventWeights  = eventWeights if eventWeights is not None else np.ones(nmbEvents, dtype = npt.Float64),  # all events have weight 1
+  )
 
 
 @dataclass
@@ -674,51 +777,65 @@ class AcceptanceIntegralMatrix:
 
   def calculate(self) -> None:
     """Calculates integral matrix of basis functions from (accepted) phase-space data"""
+    #TODO integral calculation seems to be broken when ROOT.EnableImplicitMT()  is used
     # ensure compatibility of moment indices for measured and physical moments
     assert self.indicesMeas.maxL >= self.indicesPhys.maxL, f"{self.indicesMeas.maxL=} must be equal to or larger than {self.indicesPhys.maxL=}"
     assert self.indicesMeas.polarized == self.indicesPhys.polarized, f"{self.indicesMeas.polarized=} and {self.indicesPhys.polarized=} must be the same"
     # read input data
     if self.dataSet.phaseSpaceData is None:
       print("Warning: no phase-space data; using perfect acceptance")
-      self._IFlatIndex = np.eye(len(self.indicesMeas), dtype = np.complex128)
+      self._IFlatIndex = np.eye(len(self.indicesMeas), dtype = npt.Complex128)
       return
     print("Reading phase-space data for the calculation of the acceptance integral matrix")
-    beamPol, thetas, phis, Phis, eventWeights = readInputData(
+    inputData = readInputData(
       polarization = self.dataSet.polarization,
       data         = self.dataSet.phaseSpaceData,
       weightColumn = getattr(self.dataSet, "weightColumn", None),
     )
-    nmbAccEvents = thetas.size()
-    # calculate basis-function values for measured moments; Eq. (175); defined in `cpp/basisFunctions.C`
-    nmbMomentsMeas = len(self.indicesMeas)
-    fMeas: npt.NDArray[npt.Shape["nmbMomentsMeas, nmbAccEvents"], npt.Complex128] = np.empty((nmbMomentsMeas, nmbAccEvents), dtype = np.complex128)
-    for flatIndexMeas in self.indicesMeas.flatIndices:
-      qnIndexMeas = self.indicesMeas[flatIndexMeas]
-      fMeas[flatIndexMeas] = np.asarray(ROOT.f_meas(  #TODO if ROOT.f_meas would be an RVec, np.asarray would be zero copy; not sure this is also true for std::vector
-        qnIndexMeas.momentIndex, qnIndexMeas.L, qnIndexMeas.M,
-        thetas,
-        phis,
-        Phis,
-        beamPol,
-      ))
-    # calculate basis-function values for physical moments; Eq. (176); defined in `cpp/basisFunctions.C`
+    nmbAccEvents = inputData.thetas.size()
+    assert nmbAccEvents > 0, f"Data contain zero accepted events; cannot calculate acceptance integral matrix"
+    # precalculate basis-function values for physical moments; Eq. (176); defined in `cpp/basisFunctions.C`
+    # values are weighted by the event weights and stored for later use in the integral matrix calculation
+    #!NOTE! Since basis-function values are stored for all moments for
+    #       all events, this may consume a significant amount of
+    #       memory.  Memory consumption scales with the L_max of the
+    #       physical moments and the number of events.
     nmbMomentsPhys = len(self.indicesPhys)
-    fPhys: npt.NDArray[npt.Shape["nmbMomentsPhys, nmbAccEvents"], npt.Complex128] = np.empty((nmbMomentsPhys, nmbAccEvents), dtype = np.complex128)
+    fPhysWeighted: npt.NDArray[npt.Shape["nmbMomentsPhys, nmbAccEvents"], npt.Complex128] = np.empty((nmbMomentsPhys, nmbAccEvents), dtype = npt.Complex128)
     for flatIndexPhys in self.indicesPhys.flatIndices:
       qnIndexPhys = self.indicesPhys[flatIndexPhys]
-      fPhys[flatIndexPhys] = np.asarray(ROOT.f_phys(
+      fPhysView = ComplexVectorNumPyView(ROOT.f_phys(
         qnIndexPhys.momentIndex, qnIndexPhys.L, qnIndexPhys.M,
-        thetas,
-        phis,
-        Phis,
-        beamPol,
+        inputData.thetasThrown,
+        inputData.phisThrown,
+        inputData.PhisThrown,
+        inputData.beamPol,
       ))
+      fPhysWeighted[flatIndexPhys] = np.multiply(inputData.eventWeights, fPhysView)  # element-wise multiplication
     # calculate integral-matrix elements; Eq. (178)
-    self._IFlatIndex = np.empty((nmbMomentsMeas, nmbMomentsPhys), dtype = np.complex128)
-    for flatIndexMeas in self.indicesMeas.flatIndices:
-      for flatIndexPhys in self.indicesPhys.flatIndices:
-        self._IFlatIndex[flatIndexMeas, flatIndexPhys] = ((8 * np.pi**2 / self.dataSet.nmbGenEvents)
-          * np.dot(np.multiply(eventWeights, fMeas[flatIndexMeas]), fPhys[flatIndexPhys]))
+    nmbMomentsMeas = len(self.indicesMeas)
+    self._IFlatIndex = np.empty((nmbMomentsMeas, nmbMomentsPhys), dtype = npt.Complex128)
+    for flatIndexPhys in self.indicesPhys.flatIndices:
+      for flatIndexMeas in self.indicesMeas.flatIndices:
+        # calculate basis-function values for measured moments; Eq. (175); defined in `cpp/basisFunctions.C`
+        qnIndexMeas = self.indicesMeas[flatIndexMeas]
+        fMeasView = ComplexVectorNumPyView(ROOT.f_meas(
+          qnIndexMeas.momentIndex, qnIndexMeas.L, qnIndexMeas.M,
+          inputData.thetas,
+          inputData.phis,
+          inputData.Phis,
+          inputData.beamPol,
+        ))
+        self._IFlatIndex[flatIndexMeas, flatIndexPhys] = (8 * np.pi**2 / self.dataSet.nmbGenEvents) * np.dot(fMeasView, fPhysWeighted[flatIndexPhys])
+    # print singular values for debugging purposes
+    singularValues = np.linalg.svd(self.matrix, compute_uv = False)  # singular values sorted in descending order
+    print(
+      f"Condition number of acceptance integral matrix: {singularValues[0] / singularValues[-1] if singularValues[-1] != 0 else float('inf')}, "
+      f"singular values: {singularValues}"
+    )
+    tolerance = 1e-12
+    if singularValues[-1] < tolerance:
+      print("Warning: acceptance integral matrix is rank-deficient")
     assert self.isValid(), f"Acceptance integral matrix does not exist or has wrong shape"
 
   def isValid(self) -> bool:
@@ -768,7 +885,7 @@ class MomentValue:
   uncertIm:   float    # uncertainty of imaginary part
   binCenters: dict[KinematicBinningVariable, float]                         = field(default_factory = dict)  # center values of variables that define kinematic bin
   label:      str                                                           = ""  # label used for printing
-  bsSamples:  npt.NDArray[npt.Shape["nmbBootstrapSamples"], npt.Complex128] = np.zeros((0, ), dtype = np.complex128)  # array with moment values for each bootstrap sample; array is empty if bootstrapping is disabled
+  bsSamples:  npt.NDArray[npt.Shape["nmbBootstrapSamples"], npt.Complex128] = np.zeros((0, ), dtype = npt.Complex128)  # array with moment values for each bootstrap sample; array is empty if bootstrapping is disabled
 
   def __iter__(self) -> Iterator[Any]:
     """Returns iterator over shallow copy of fields"""
@@ -844,11 +961,11 @@ class MomentResult:
 
   def __post_init__(self) -> None:
     nmbMoments = len(self)
-    self._valsFlatIndex      = np.zeros((nmbMoments, ),                         dtype = np.complex128)
-    self._V_ReReFlatIndex    = np.zeros((nmbMoments, nmbMoments),               dtype = np.float64)
-    self._V_ImImFlatIndex    = np.zeros((nmbMoments, nmbMoments),               dtype = np.float64)
-    self._V_ReImFlatIndex    = np.zeros((nmbMoments, nmbMoments),               dtype = np.float64)
-    self._bsSamplesFlatIndex = np.zeros((nmbMoments, self.nmbBootstrapSamples), dtype = np.complex128)
+    self._valsFlatIndex      = np.zeros((nmbMoments, ),                         dtype = npt.Complex128)
+    self._V_ReReFlatIndex    = np.zeros((nmbMoments, nmbMoments),               dtype = npt.Float64)
+    self._V_ImImFlatIndex    = np.zeros((nmbMoments, nmbMoments),               dtype = npt.Float64)
+    self._V_ReImFlatIndex    = np.zeros((nmbMoments, nmbMoments),               dtype = npt.Float64)
+    self._bsSamplesFlatIndex = np.zeros((nmbMoments, self.nmbBootstrapSamples), dtype = npt.Complex128)
     self._valid = False
 
   @property
@@ -864,7 +981,7 @@ class MomentResult:
     """Sets number of bootstrap samples to be calculated and clears internal array that stores the bootstrap samples"""
     self._nmbBootstrapSamples = value
     nmbMoments = len(self)
-    self._bsSamplesFlatIndex = np.zeros((nmbMoments, self.nmbBootstrapSamples), dtype = np.complex128)
+    self._bsSamplesFlatIndex = np.zeros((nmbMoments, self.nmbBootstrapSamples), dtype = npt.Complex128)
 
   @property
   def valid(self) -> bool:
@@ -1040,7 +1157,7 @@ class MomentResult:
           uncertIm   = 0.0,
           binCenters = self.binCenters,
           label      = self.label,
-          bsSamples  = np.zeros((self.nmbBootstrapSamples, ), dtype = np.complex128),
+          bsSamples  = np.zeros((self.nmbBootstrapSamples, ), dtype = npt.Complex128),
         )
       else:
         raise exc
@@ -1168,10 +1285,18 @@ class MomentResult:
     # Eq. (11) in https://halldweb.jlab.org/doc-private/DocDB/ShowDocument?docid=6125&version=2
     if not self:
       raise ValueError("MomentResult is not valid; cannot access covariance values")
-    return np.block([
-      [self._V_ReReFlatIndex,   self._V_ReImFlatIndex],
-      [self._V_ReImFlatIndex.T, self._V_ImImFlatIndex],
-    ])
+    return compositeCovMatrixFromMinimalCov(
+      V_reRe = self._V_ReReFlatIndex,
+      V_reIm = self._V_ReImFlatIndex,
+      V_imIm = self._V_ImImFlatIndex,
+    )
+
+  def setCovarianceMatrixFromComp(
+    self,
+    V_comp: npt.NDArray[npt.Shape["2 * nmbMoments, 2 * nmbMoments"], npt.Float64],
+  ) -> None:
+    """Set internal covariance matrices for real and imaginary parts from composite covariance matrix"""
+    self._V_ReReFlatIndex, self._V_ReImFlatIndex, self._V_ImImFlatIndex = minimalCovMatricesFromCompositeCov(V_comp)
 
   @property
   def hermitianAndPseudoCovarianceMatrix(self) \
@@ -1181,54 +1306,55 @@ class MomentResult:
     # Eqs. (101) and (102)
     if not self:
       raise ValueError("MomentResult is not valid; cannot access covariance values")
-    return (self._V_ReReFlatIndex + self._V_ImImFlatIndex + 1j * (self._V_ReImFlatIndex.T - self._V_ReImFlatIndex),  # Hermitian covariance matrix
-            self._V_ReReFlatIndex - self._V_ImImFlatIndex + 1j * (self._V_ReImFlatIndex.T + self._V_ReImFlatIndex))  # pseudo-covariance matrix
+    return hermitianAndPseudoCovMatricesFromMinimalCov(
+      V_reRe = self._V_ReReFlatIndex,
+      V_reIm = self._V_ReImFlatIndex,
+      V_imIm = self._V_ImImFlatIndex,
+    )
 
   @property
   def augmentedCovarianceMatrix(self) -> npt.NDArray[npt.Shape["2 * nmbMoments, 2 * nmbMoments"], npt.Complex128]:
     """Returns augmented covariance matrix for all moments indexed by flat index"""
     if not self:
       raise ValueError("MomentResult is not valid; cannot access covariance values")
-    V_Hermit, V_pseudo = self.hermitianAndPseudoCovarianceMatrix
-    # Eq. (95)
-    return np.block([
-      [V_Hermit,               V_pseudo              ],
-      [np.conjugate(V_pseudo), np.conjugate(V_Hermit)],
-    ])
+    return augmentedCovMatrixFromMinimalCov(
+      V_reRe = self._V_ReReFlatIndex,
+      V_reIm = self._V_ReImFlatIndex,
+      V_imIm = self._V_ImImFlatIndex,
+    )
 
-  def setCovarianceMatricesFrom(
+  def setCovarianceMatrixFromAug(
     self,
     V_aug: npt.NDArray[npt.Shape["2 * nmbMoments, 2 * nmbMoments"], npt.Complex128],
   ) -> None:
     """Set internal covariance matrices for real and imaginary parts from augmented covariance matrix"""
-    nmbMoments = len(self.indices)
-    V_Hermit = V_aug[:nmbMoments, :nmbMoments]  # Hermitian covariance matrix; Eq. (88)
-    V_pseudo = V_aug[:nmbMoments, nmbMoments:]  # pseudo-covariance matrix; Eq. (88)
-    self._V_ReReFlatIndex = (np.real(V_Hermit) + np.real(V_pseudo)) / 2  # Eq. (91)
-    self._V_ImImFlatIndex = (np.real(V_Hermit) - np.real(V_pseudo)) / 2  # Eq. (92)
-    self._V_ReImFlatIndex = (np.imag(V_pseudo) - np.imag(V_Hermit)) / 2  # Eq. (93)
+    self._V_ReReFlatIndex, self._V_ReImFlatIndex, self._V_ImImFlatIndex = minimalCovMatricesFromAugmentedCov(V_aug)
 
   def normalize(self) -> None:
     """Scales all moment values by common factor such that H_0(0, 0) = 1"""
     if not self:
       raise ValueError("MomentResult is not valid; cannot normalize")
-    norm: complex = self[self.indices[QnMomentIndex(momentIndex = 0, L = 0, M = 0)]].val  # get value of H_0(0, 0)
-    self._valsFlatIndex /= norm
-    # since H_0(0, 0) might be complex-valued, we have to
-    # i) convert covariance matrices to an augmented covariance matrix
-    V_aug = self.augmentedCovarianceMatrix
-    # ii) scale the augmented covariance matrix with the complex-valued normalization factor
-    #!NOTE! this is not 100% correct because H_0(0, 0) actually
-    #  becomes a constant and its variance should actually be removed
-    #  from the covariance matrix; cross-check with the bootstrap
-    #  estimates to see whether this effect is negligible
-    V_aug /= norm**2
-    # iii) convert the augmented covariance matrix back to the covariance matrices for real and imaginary parts
-    self.setCovarianceMatricesFrom(V_aug)
+    H000index = self.indices[QnMomentIndex(momentIndex = 0, L = 0, M = 0)] # index of H_0(0, 0)
+    H000val: complex = self[H000index].val  # value of H_0(0, 0)
+    # normalize all moment values by H_0(0, 0)
+    self._valsFlatIndex /= H000val
+    # perform linear uncertainty propagation
+    nmbMoments = len(self)
+    Vunnorm_aug = self.augmentedCovarianceMatrix  # augmented covariance matrix for unnormalized moments
+    # Jacobian of normalization transformation
+    J = np.zeros((nmbMoments, nmbMoments), dtype = npt.Complex128)
+    for i in range(1, nmbMoments):  # Eq. (141)
+      J[i, i] = 1.0 / H000val  # partial derivative of H_i / H_0 w.r.t. H_i
+      J[i, 0] = -self[i].val / (H000val**2)  # partial derivative of H_i / H_0 w.r.t. H_0
+    Jconj = np.zeros_like(J)  # conjugate-coordinate Jacobian; Eq. (142)
+    J_aug = augmentedMatrixFromDirectAndComplementary(J, Jconj)  # augmented Jacobian; Eq. (133)
+    # set covariance matrix for normalized moments
+    Vnorm_aug = J_aug @ (Vunnorm_aug @ np.asmatrix(J_aug).H)  # augmented covariance matrix for normalized moments; Eq. (140)
+    self.setCovarianceMatrixFromAug(Vnorm_aug)
     # normalize each bootstrap sample
     for bsSampleIndex in range(self.nmbBootstrapSamples):
-      norm = self._bsSamplesFlatIndex[self.indices[QnMomentIndex(momentIndex = 0, L = 0, M = 0)], bsSampleIndex]
-      self._bsSamplesFlatIndex[:, bsSampleIndex] /= norm
+      H000val = self._bsSamplesFlatIndex[H000index, bsSampleIndex]
+      self._bsSamplesFlatIndex[:, bsSampleIndex] /= H000val
 
   def savePickle(
     self,
@@ -1554,9 +1680,9 @@ class MomentResultsKinematicBinning:
     pickleFilePath: str,
   ) -> MomentResultsKinematicBinning:
     """Loads `MomentResultsKinematicBinning` from pickle file"""
+    print(f"Loading moment results from file '{pickleFilePath}'")
     with open(pickleFilePath, "rb") as file:
       return pickle.load(file)
-    print(f"Loaded moment results from file '{pickleFilePath}'")
 
 
 @dataclass
@@ -1677,13 +1803,20 @@ class MomentCalculator:
     REAL_DATA            = 0
     ACCEPTED_PHASE_SPACE = 4
 
+  class LinalgMethodType(Enum):
+    """Enumerates linear-algebra methods used for moment analysis"""
+    MATRIX_INVERSION          = 0  # inverse or pseudo-inverse of acceptance integral matrix
+    GENERALIZED_LEAST_SQUARES = 1  # generalized least-squares method
+
   def calculateMoments(
     self,
-    dataSourceType:            DataSourceType = DataSourceType.REAL_DATA,  # type of data to calculate moments from
-    normalize:                 bool           = True,   # if set, physical moments are normalized to H_0(0, 0)
-    applyCovPoissonCorrection: bool           = True,   # if set, Poissonian fluctuation of number of events is taken into account  #TODO add this to `AnalysisConfig`?
-    nmbBootstrapSamples:       int            = 0,      # number of bootstrap samples; 0 means no bootstrapping
-    bootstrapRandomSeed:       int            = 12345,  # seed used for random number generator used for bootstrap samples
+    dataSourceType:            DataSourceType   = DataSourceType.REAL_DATA,  # type of data to calculate moments from
+    normalize:                 bool             = True,   # if set, physical moments are normalized to H_0(0, 0)
+    applyCovPoissonCorrection: bool             = True,   # if set, Poissonian fluctuation of number of events is taken into account  #TODO add this to `AnalysisConfig`?
+    nmbBootstrapSamples:       int              = 0,      # number of bootstrap samples; 0 means no bootstrapping
+    bootstrapRandomSeed:       int              = 12345,  # seed used for random number generator used for bootstrap samples
+    linalgMethod:              LinalgMethodType = LinalgMethodType.MATRIX_INVERSION,  # method used for moment calculation
+    # linalgMethod:              LinalgMethodType = LinalgMethodType.GENERALIZED_LEAST_SQUARES,  # method used for moment calculation
   ) -> None:
     """Calculates photoproduction moments and their covariances using given data source"""
     # ensure compatibility of moment indices for measured and physical moments
@@ -1701,52 +1834,52 @@ class MomentCalculator:
     else:
       raise ValueError(f"Unknown data source '{dataSourceType}'")
     print("Reading input data for moment calculation")
-    beamPol, thetas, phis, Phis, eventWeights = readInputData(
+    inputData = readInputData(
       polarization      = dataSet.polarization,
       data              = dataSet.data,
       flipSignOfWeights = self.flipSignOfWeights,
       weightColumn      = getattr(dataSet, "weightColumn", None),
     )
-    nmbEvents = thetas.size()
-    # calculate basis-function values and values of measured moments
+    nmbEvents = inputData.thetas.size()
+    if nmbEvents == 0:
+      print("WARNING: Input data do not contain any events; all moments are zero")
+      return
+    # calculate values of measured moments from weighted sum of values of basis functions for events
     bootstrapIndices = BootstrapIndices(nmbEvents, nmbBootstrapSamples, bootstrapRandomSeed)
     self.HMeas.nmbBootstrapSamples = nmbBootstrapSamples
     self.HMeas.bootstrapRandomSeed = bootstrapRandomSeed
     nmbMomentsMeas = len(self.indicesMeas)
-    fMeas: npt.NDArray[npt.Shape["nmbMomentsMeas, nmbEvents"], npt.Complex128] = np.empty((nmbMomentsMeas, nmbEvents), dtype = np.complex128)
+    fMeasWeighted: npt.NDArray[npt.Shape["nmbMomentsMeas, nmbEvents"], npt.Complex128] = np.empty((nmbMomentsMeas, nmbEvents), dtype = npt.Complex128)
     for flatIndex in self.indicesMeas.flatIndices:
       qnIndex = self.indicesMeas[flatIndex]
-      fMeas[flatIndex] = np.asarray(ROOT.f_meas(
+      fMeasView = ComplexVectorNumPyView(ROOT.f_meas(
         qnIndex.momentIndex, qnIndex.L, qnIndex.M,
-        thetas,
-        phis,
-        Phis,
-        beamPol,
+        inputData.thetas,
+        inputData.phis,
+        inputData.Phis,
+        inputData.beamPol,
       ))  # Eq. (176)
-      weightedSum = eventWeights.dot(fMeas[flatIndex])
-      self.HMeas._valsFlatIndex[flatIndex] = 2 * np.pi * weightedSum  # Eq. (179)
+      fMeasWeighted[flatIndex] = np.multiply(inputData.eventWeights, fMeasView)  # element-wise multiplication
+      self.HMeas._valsFlatIndex[flatIndex] = 2 * np.pi * np.sum(fMeasWeighted[flatIndex])  # Eq. (179)
       # perform bootstrapping of HMeas
       if nmbBootstrapSamples > 0:
         print(f"Calculating {nmbBootstrapSamples} bootstrap samples for measured moment {self.indicesMeas[flatIndex].label}")
       for bsSampleIndex, bsDataIndices in enumerate(bootstrapIndices):  # loop over same set of random data indices for each flatIndex
-        # resample data
-        fMeasBsSample        = fMeas[flatIndex][bsDataIndices]
-        eventWeightsBsSample = eventWeights    [bsDataIndices]
-        # calculate bootstrap sample
-        self.HMeas._bsSamplesFlatIndex[flatIndex, bsSampleIndex] = 2 * np.pi * eventWeightsBsSample.dot(fMeasBsSample)
-    # calculate covariance matrices for measured moments; Eqs. (88), (180), and (181) #TODO update eq numbers
-    fMeasWeighted = eventWeights * fMeas
+        fMeasWeightedBsSample = fMeasWeighted[flatIndex][bsDataIndices]  # resample data
+        self.HMeas._bsSamplesFlatIndex[flatIndex, bsSampleIndex] = 2 * np.pi * np.sum(fMeasWeightedBsSample)  # calculate bootstrap sample
+    # calculate covariance matrices for measured moments; Eqs. (88), (180), and (181)
     Vmeas_aug = (2 * np.pi)**2 * nmbEvents * np.cov(fMeasWeighted, np.conjugate(fMeasWeighted), ddof = 1)
     if applyCovPoissonCorrection:
       # add correction that accounts for Poissonian fluctuations of number of events; Eqs. (123) and (124)
       fMeasWeightedMean = np.mean(fMeasWeighted, axis = 1)
-      fMeasWeightedMean_aug = np.block([fMeasWeightedMean, np.conjugate(fMeasWeightedMean)])
+      fMeasWeightedMean_aug = augmentedVectorFromComplex(fMeasWeightedMean)
       Vmeas_aug += (2 * np.pi)**2 * nmbEvents * np.outer(fMeasWeightedMean_aug, np.conjugate(fMeasWeightedMean_aug))
-    self.HMeas.setCovarianceMatricesFrom(Vmeas_aug)
+    self.HMeas.setCovarianceMatrixFromAug(Vmeas_aug)
+    self.HMeas.valid = True
     # calculate physical moments and propagate uncertainty
     self.HPhys.nmbBootstrapSamples = nmbBootstrapSamples
     self.HPhys.bootstrapRandomSeed = bootstrapRandomSeed
-    Vphys_aug = np.empty(Vmeas_aug.shape, dtype = np.complex128)
+    Vphys_aug = np.empty(Vmeas_aug.shape, dtype = npt.Complex128)  # augmented covariance matrix of physical moments
     if integralMatrix is None:
       # ideal detector: physical moments are identical to measured moments
       #TODO this assertion is too strict, it is sufficient that maxL of measured moments is larger than maxL of physical moments and then only the corresponding subset of the measured moments and covariances is copied
@@ -1754,31 +1887,132 @@ class MomentCalculator:
       np.copyto(self.HPhys._valsFlatIndex, self.HMeas._valsFlatIndex)
       np.copyto(Vphys_aug, Vmeas_aug)
       np.copyto(self.HPhys._bsSamplesFlatIndex, self.HMeas._bsSamplesFlatIndex)
+      self.HPhys.setCovarianceMatrixFromAug(Vphys_aug)
     else:
       assert self.indicesMeas.maxL >= self.indicesPhys.maxL, f"{self.indicesMeas.maxL=} must be equal to or larger than {self.indicesPhys.maxL=}"
       nmbMomentsPhys = len(self.indicesPhys)
-      # get (pseudo-)inverse of acceptance integral matrix
-      Iinv = integralMatrix.inverse
-      # calculate physical moments, i.e. correct for detection efficiency
-      self.HPhys._valsFlatIndex = Iinv @ self.HMeas._valsFlatIndex  # Eq. (83)
-      # calculate bootstrap samples for H_phys
-      if nmbBootstrapSamples > 0:
-        print(f"Calculating {nmbBootstrapSamples} bootstrap samples for physical moments")
-      for bsSampleIndex in range(nmbBootstrapSamples):
-        self.HPhys._bsSamplesFlatIndex[:, bsSampleIndex] = Iinv @ self.HMeas._bsSamplesFlatIndex[:, bsSampleIndex]
-      # perform linear uncertainty propagation
-      J = Iinv  # Jacobian of efficiency correction; Eq. (101)
-      Jconj = np.zeros((nmbMomentsPhys, nmbMomentsMeas), dtype = np.complex128)  # conjugate Jacobian; Eq. (101)
-      J_aug = np.block([
-        [J,                   Jconj],
-        [np.conjugate(Jconj), np.conjugate(J)],
-      ])  # augmented Jacobian; Eq. (98)
-      Vphys_aug = J_aug @ (Vmeas_aug @ np.asmatrix(J_aug).H)  #!NOTE! @ is left-associative; Eq. (85)
-    self.HPhys.setCovarianceMatricesFrom(Vphys_aug)
+      if linalgMethod == MomentCalculator.LinalgMethodType.MATRIX_INVERSION:
+        # get (pseudo-)inverse of acceptance integral matrix
+        Iinv = integralMatrix.inverse
+        # calculate physical moments, i.e. correct for detection efficiency ignoring the covariance of the measured moments
+        self.HPhys._valsFlatIndex = Iinv @ self.HMeas._valsFlatIndex  # Eq. (83)
+        # calculate bootstrap samples for H_phys
+        if nmbBootstrapSamples > 0:
+          print(f"Calculating {nmbBootstrapSamples} bootstrap samples for physical moments")
+        for bsSampleIndex in range(nmbBootstrapSamples):
+          self.HPhys._bsSamplesFlatIndex[:, bsSampleIndex] = Iinv @ self.HMeas._bsSamplesFlatIndex[:, bsSampleIndex]
+        # perform linear uncertainty propagation
+        J = Iinv  # Jacobian of efficiency correction; Eq. (101)
+        Jconj = np.zeros_like(J)  # conjugate-coordinate Jacobian; Eq. (101)
+        J_aug = augmentedMatrixFromDirectAndComplementary(J, Jconj)  # augmented Jacobian; Eq. (98)
+        Vphys_aug = J_aug @ (Vmeas_aug @ np.asmatrix(J_aug).H)  # Eq. (85)
+        self.HPhys.setCovarianceMatrixFromAug(Vphys_aug)
+      elif linalgMethod == MomentCalculator.LinalgMethodType.GENERALIZED_LEAST_SQUARES:
+        print("Using generalized least-squares method to estimate physical moments")
+        # construct quantities in real-valued composite representation
+        Hmeas_comp = compositeVectorFromComplex(self.HMeas._valsFlatIndex)  # composite measured moments, Eq. (141)
+        Vmeas_comp = self.HMeas.compositeCovarianceMatrix  # composite measured covariance matrix
+        singularValues = np.linalg.svd(Vmeas_comp, compute_uv = False)  # singular values sorted in descending order  #TODO move this into a separate function
+        print(f"!!! {singularValues=}")
+        I = integralMatrix.matrix
+        I_comp = np.block([
+          [I.real, -I.imag],
+          [I.imag,  I.real],
+        ])  # composite integral matrix; Eq. (142)
+        # construct quantities in reduced representation by removing Im[H_i(L, 0)], which are exactly zero, from measured and
+        # physical moments using boolean masks
+        Hmeas_mask = np.full_like(Hmeas_comp, True, dtype = npt.Bool)  # mask for measured moments
+        for qnIndex in self.indicesMeas.qnIndices:
+          if qnIndex.M == 0:
+            HiL0indexImagPart = self.indicesMeas[qnIndex] + nmbMomentsMeas
+            Hmeas_mask[HiL0indexImagPart] = False  # mask imaginary part of measured H_i(L, 0)
+        Hphys_mask = np.full((2 * nmbMomentsPhys), True, dtype = npt.Bool)  # mask for physical moments
+        for qnIndex in self.indicesPhys.qnIndices:
+          if qnIndex.M == 0:
+            HiL0indexImagPart = self.indicesPhys[qnIndex] + nmbMomentsPhys
+            Hphys_mask[HiL0indexImagPart] = False  # mask imaginary part of physical H_i(L, 0)
+        Hmeas_red = Hmeas_comp[Hmeas_mask]  # reduced measured moments: H_meas^red = S_meas H_meas^comp; Eq. (145)
+        # reduced covariance matrix of measured moments V_meas^red = S_meas V_meas^comp S_meas^T; Eq. (152)
+        Vmeas_red = Vmeas_comp[np.ix_(Hmeas_mask, Hmeas_mask)]  # Boolean indexing performs the same row/column selection as S_meas
+        singularValues = np.linalg.svd(Vmeas_red, compute_uv = False)  # singular values sorted in descending order
+        print(f"!!! {singularValues=}")
+        # reduced acceptance integral matrix I_red = S_meas I_comp S_phys^T; Eq. (150)
+        I_red = I_comp[np.ix_(Hmeas_mask, Hphys_mask)]  # row selection implements S_meas; column selection implements S_phys^T
+        nmbMeas, nmbPars = I_red.shape
+        if nmbMeas < nmbPars:
+          raise ValueError(f"Error: the reduced equation system is underdetermined: {nmbPars} parameters constrained by only {nmbMeas} measured values.")
+        rank_red = np.linalg.matrix_rank(I_red)
+        if rank_red < nmbPars:  # ensure that problem is well-posed
+          raise ValueError(f"Error: rank = {rank_red} of reduced acceptance integral matrix < number of parameters {nmbPars}.")
+        # calculate physical moments, accounting for detection efficiency and for the covariance of the measured moments,
+        # by solving the generalized least-squares (GLS) problem Hmeas_red = I_red Hphys_red; Eq. (xx)
+        L_V = np.linalg.cholesky(Vmeas_red)  # Cholesky factorization: V_meas^red = L_V L_V^T; requires V_meas^red to be symmetric positive definite
+        # whiten the system, i.e. transform it such that the covariance matrix
+        # of the residuals (Hmeas_red - I_red Hphys_red) becomes the identity matrix
+        #     Hmeas_white = L_V^-1 Hmeas_red
+        #     I_white     = L_V^-1 I_red
+        Hmeas_white = scipy.linalg.solve_triangular(L_V, Hmeas_red, lower = True)
+        I_white     = scipy.linalg.solve_triangular(L_V, I_red,     lower = True)
+        # after whitening the chi^2 objective function of the problem becomes a simple Euclidean norm:
+        #     ||Hmeas_white - I_white Hphys_red||^2
+        # hence the problem becomes an ordinary least-squares (OLS) problem
+        # solve the OLS problem using an SVD-based solver, avoiding explicit construction and inversion of
+        # I_red^T Vmeas_red^{-1} I_red to the parameter estimates
+        Hphys_red, _, rank_white, singularValues = np.linalg.lstsq(I_white, Hmeas_white, rcond = None)
+        if rank_white < nmbPars:  # ensure that problem is well-posed
+          raise ValueError(f"Error: rank = {rank_white} of  whitened acceptance integral matrix < number of parameters = {nmbPars}.")
+        # covariance of the reduced estimate: Vphys_red = (I_white^T I_white)^{-1}
+        # use a Cholesky solve rather than an explicit inverse
+        normalMatrix = I_white.T @ I_white  # normal matrix of the OLS problem
+        normalMatrix = 0.5 * (normalMatrix + normalMatrix.T)  # enforce exact symmetry
+        L_N = scipy.linalg.cho_factor(normalMatrix, lower = True, check_finite = True)  # Cholesky factorization of the normal matrix = L_N L_N^T + flag indicating whether the matrix is lower or upper triangular
+        Vphys_red = scipy.linalg.cho_solve(L_N, np.identity(nmbPars), check_finite = True)  # solves (I_white^T I_white) Vphys_red = I for Vphys_red, without explicitly inverting the normal matrix
+        Vphys_red = 0.5 * (Vphys_red + Vphys_red.T)  # enforce exact symmetry
+        # estimate goodness of fit using chi^2 distribution
+        residual_white = Hmeas_white - I_white @ Hphys_red
+        chi2 = residual_white.T @ residual_white
+        ndf = nmbMeas - nmbPars
+        Pvalue = 1 - scipy.stats.chi2.cdf(chi2, ndf) if ndf != 0 else float('nan')
+        print(f"Goodness of generalized least-squares fit: chi^2 / ndf = {chi2} / {ndf} = {chi2 / ndf if ndf != 0 else float('nan')}, P-value = {Pvalue}")
+        # calculate composite quantities from reduced ones
+        Hphys_comp = np.zeros((2 * nmbMomentsPhys, ), dtype = npt.Float64)
+        Hphys_comp[Hphys_mask] = Hphys_red  # composite physical moments H_phys^comp = S_phys^T H_phys^red; Eq. (154)
+        # composite covariance matrix of physical moments V_phys^comp = S_phys^T V_h_red S_phys; Eq. (154)
+        Vphys_comp = np.zeros((2 * nmbMomentsPhys, 2 * nmbMomentsPhys), dtype = npt.Float64)  # rows and columns for exact-zero components remain zero
+        Vphys_comp[np.ix_(Hphys_mask, Hphys_mask)] = Vphys_red
+        # set result
+        self.HPhys._valsFlatIndex = Hphys_comp[:nmbMomentsPhys] + 1j * Hphys_comp[nmbMomentsPhys:]  # transform composite vector back to complex vector
+        self.HPhys.setCovarianceMatrixFromComp(Vphys_comp)
+        # handle bootstrap samples for physical moments if requested
+        if nmbBootstrapSamples > 0:
+          print(f"Calculating {nmbBootstrapSamples} bootstrap samples for physical moments")
+          for bsSampleIndex in range(nmbBootstrapSamples):
+            HmeasBs_comp = compositeVectorFromComplex(self.HMeas._bsSamplesFlatIndex[:, bsSampleIndex])
+            HmeasBs_red = HmeasBs_comp[Hmeas_mask]
+            #!NOTE! GLS assumes that Vmeas and hence L_V are known
+            #  exactly; so we don't bootstrap them here to make
+            #  bootstrap estimates consistent with the original GLS
+            #  fit.  Of course, one would obtain a statistically more
+            #  correct estimate of the covariance matrix if one also
+            #  bootstrapped Vmeas.  This would also provide an
+            #  estimate of how large this contribution is.
+            HmeasBs_white = scipy.linalg.solve_triangular(L_V, HmeasBs_red, lower = True)
+            HphysBs_red, _, rank_bs, _ = np.linalg.lstsq(I_white, HmeasBs_white, rcond = None)
+            if rank_bs < nmbPars:
+              raise ValueError(
+                f"Error: rank = {rank_bs} of whitened acceptance integral matrix for bootstrap sample {bsSampleIndex} "
+                f"< number of parameters = {nmbPars}."
+              )
+            HphysBs_comp = np.zeros((2 * nmbMomentsPhys, ), dtype = npt.Float64)
+            HphysBs_comp[Hphys_mask] = HphysBs_red
+            self.HPhys._bsSamplesFlatIndex[:, bsSampleIndex] = (
+              HphysBs_comp[:nmbMomentsPhys] + 1j * HphysBs_comp[nmbMomentsPhys:]
+            )
+      else:
+        raise ValueError(f"Unknown method: {linalgMethod}")
+    self.HPhys.valid = True
     if normalize:
       self.HPhys.normalize()
-    self.HMeas.valid = True
-    self.HPhys.valid = True
 
 
   @dataclass
@@ -1798,24 +2032,25 @@ class MomentCalculator:
     ) -> None:
       """Calculates values of basis functions for all real-data events"""
       print("Reading real data for moment fit")
-      beamPol, thetas, phis, Phis, self._eventWeights = readInputData(
+      inputData = readInputData(
         polarization      = momentCalculator.dataSet.polarization,
         data              = momentCalculator.dataSet.data,
         flipSignOfWeights = self.flipSignOfWeights,
         weightColumn      = getattr(momentCalculator.dataSet, "weightColumn", None),
       )
-      nmbEvents  = len(thetas)
+      self._eventWeights = inputData.eventWeights
+      nmbEvents  = inputData.thetas.size()
       nmbMoments = len(momentCalculator.indicesPhys)
       print(f"Calculating values of basis functions for {nmbMoments} moments and {nmbEvents} real-data events")
-      self._baseFcnVals = np.zeros((nmbMoments, nmbEvents), dtype = np.float64)
+      self._baseFcnVals = np.zeros((nmbMoments, nmbEvents), dtype = npt.Float64)
       for flatIndex in momentCalculator.indicesPhys.flatIndices:
         qnIndex = momentCalculator.indicesPhys[flatIndex]
         self._baseFcnVals[flatIndex] = np.asarray(ROOT.f_basis(
           qnIndex.momentIndex, qnIndex.L, qnIndex.M,
-          thetas,
-          phis,
-          Phis,
-          beamPol,
+          inputData.thetas,
+          inputData.phis,
+          inputData.Phis,
+          inputData.beamPol,
         ))
 
     def _calculateIntegralVector(
@@ -1826,36 +2061,35 @@ class MomentCalculator:
       nmbMoments = len(momentCalculator.indicesPhys)
       if momentCalculator.dataSet.phaseSpaceData is None:
         print("Warning: no phase-space data; using perfect acceptance")
-        self._integralVector = np.zeros((nmbMoments, ), dtype = np.float64)
+        self._integralVector = np.zeros((nmbMoments, ), dtype = npt.Float64)
         H000Index: int = momentCalculator.indicesPhys[QnMomentIndex(momentIndex = 0, L = 0, M = 0)]
         self._integralVector[H000Index] = 1.0
         self._phaseSpaceEfficiency      = 1.0
         return
       print("Reading phase-space data for the calculation of the acceptance integral vector")
-      #TODO add case with perfect acceptance when accepted phase-space data are not provided
-      beamPolAccPs, thetasAccPs, phisAccPs, PhisAccPs, eventWeightsAccPs = readInputData(
+      accPsData = readInputData(
         polarization = momentCalculator.dataSet.polarization,
         data         = momentCalculator.dataSet.phaseSpaceData,
         weightColumn = getattr(momentCalculator.dataSet, "weightColumn", None),
       )
-      nmbEventsAccPs = len(thetasAccPs)
+      nmbEventsAccPs = len(accPsData.thetas)
       self._phaseSpaceEfficiency = nmbEventsAccPs / momentCalculator.dataSet.nmbGenEvents  # efficiency averaged over phase space
       print(f"Calculating acceptance integral vector for {nmbMoments} moments from {nmbEventsAccPs} accepted phase-space events")
-      self._integralVector = np.zeros((nmbMoments, ), dtype = np.float64)
+      self._integralVector = np.zeros((nmbMoments, ), dtype = npt.Float64)
       for flatIndex in momentCalculator.indicesPhys.flatIndices:
         # calculate basis-functions value for each accepted phase-space event
         qnIndex = momentCalculator.indicesPhys[flatIndex]
         baseFcnValsAccPs: npt.NDArray[npt.Shape["nmbAccEvents"], npt.Float64] = np.asarray(ROOT.f_basis(
           qnIndex.momentIndex, qnIndex.L, qnIndex.M,
-          thetasAccPs,
-          phisAccPs,
-          PhisAccPs,
-          beamPolAccPs,
+          accPsData.thetas,  #TODO should we use the thrown values here?
+          accPsData.phis,
+          accPsData.Phis,
+          accPsData.beamPol,
         ))
         # calculate accepted phase-space integral by summing basis-functions values over accepted phase-space events
         #TODO why prefactor is not 8 * np.pi**2 / N?
         self._integralVector[flatIndex] = ((4 * np.pi / momentCalculator.dataSet.nmbGenEvents)
-          * np.sum(np.sort(np.multiply(eventWeightsAccPs, baseFcnValsAccPs))))  # sorting values reduces rounding errors
+          * np.sum(np.sort(np.multiply(accPsData.eventWeights, baseFcnValsAccPs))))  # sorting values reduces rounding errors
 
     def __post_init__(
       self,
@@ -1869,7 +2103,7 @@ class MomentCalculator:
     def _intensityFcn(  #TODO improve naming
       self,
       moments: npt.NDArray[npt.Shape["nmbMoments"], npt.Float64]  # fit parameters = all non-zero moment values: [{Re H_0}, {Re H_1}, {Im H_2}]
-    ) -> tuple[np.float64, npt.NDArray[npt.Shape["nmbEvents"], npt.Float64]]:
+    ) -> tuple[npt.Float64, npt.NDArray[npt.Shape["nmbEvents"], npt.Float64]]:
       """Returns the integral of the intensity function and the intensities for each event"""
       # calculate intensities for all events
       intensities: npt.NDArray[npt.Shape["nmbEvents"], npt.Float64] = np.dot(moments, self._baseFcnVals)
@@ -1880,7 +2114,7 @@ class MomentCalculator:
     def __call__(
       self,
       moments: npt.NDArray[npt.Shape["nmbMoments"], npt.Float64]  # fit parameters = all non-zero moment values: [{Re H_0}, {Re H_1}, {Im H_2}]
-    ) -> np.float64:
+    ) -> npt.Float64:
       """Returns negative log-likelihood function for given moment parameters"""
       integral, intensities = self._intensityFcn(moments)
       if self.printNonPositiveIntensities:
@@ -1888,7 +2122,7 @@ class MomentCalculator:
         nonPositiveIndices     = np.where(intensities <= 0)[0]
         if nonPositiveIntensities.size > 0:
           print(f"Warning: non-positive intensities: {nonPositiveIntensities} with event weights {self._eventWeights[nonPositiveIndices]}")
-      weightedLogIntensities = self._eventWeights * np.log(intensities + np.finfo(dtype = float).tiny)  # protect against 0 intensities
+      weightedLogIntensities = self._eventWeights * np.log(intensities + np.finfo(dtype = npt.Float64).tiny)  # protect against 0 intensities
       return -(np.sum(np.sort(weightedLogIntensities)).item() - integral)  # sorting summands reduces rounding errors; use item() to ensure that sum is scalar quantity
 
     @property
@@ -1912,7 +2146,7 @@ class MomentCalculator:
     startValues:              npt.NDArray[npt.Shape["nmbMoments"], npt.Float64],  # initial values for fit parameters
     indices:                  MomentIndices,  # indices that define set of moments to fit
     minuit:                   im.Minuit | None              = None,   # use provided Minuit object for reentrant fitting; if None, a new Minuit object is created
-    fixMomentsToZero:         Sequence[int | QnMomentIndex] = [],     # list of moment indices, for which the fit parameters are fixed to zero
+    fixMomentsToZero:         Sequence[int | QnMomentIndex] = (),     # moment indices, for which the fit parameters are fixed to zero
   ) -> im.Minuit:
     """Estimates photoproduction moments and their covariances by fitting intensity model to data from the given source"""
     if minuit is None:
@@ -2049,7 +2283,7 @@ class MomentCalculator:
     nmbEventsSigCorr = negativeLogLikelihoodFcn.nmbSignalEvents / negativeLogLikelihoodFcn.phaseSpaceEfficiency  # number of acceptance-corrected signal events
     nmbMoments = len(self.indicesPhys)
     for _ in range(nmbFitAttempts):
-      # startValues = np.zeros(nmbMoments, dtype = np.float64)  # set all start values to 0
+      # startValues = np.zeros(nmbMoments, dtype = npt.Float64)  # set all start values to 0
       # generate start values that are Gaussian-distributed around 0
       startValues = np.random.normal(loc = 0, scale = startValueStdDevScale * nmbEventsSigCorr, size = nmbMoments)  #!NOTE! convergence rate is very sensitive to scale parameter
       startValues[0] = nmbEventsSigCorr  # set H_0(0, 0) to number of acceptance-corrected signal events

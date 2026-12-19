@@ -38,17 +38,10 @@ def print_command_line_arguments(args: argparse.Namespace) -> None:
   print("-------------------------------------------------------------------------------")
 
 
-#TODO is this really needed?
 def makeDirPath(dirPath: str) -> str:
   """Create path to directory and return directory path as given by argument"""
-  try:
-    os.makedirs(dirPath, exist_ok = False)
-  except FileExistsError:
-    pass  # directory already exists; do nothing
-  except Exception:
-    raise  # something went wrong
-  else:
-    print(f"Created directory '{dirPath}'")
+  os.makedirs(dirPath, exist_ok=True)
+  print(f"Directory ensured at '{dirPath}'")
   return dirPath
 
 
@@ -134,3 +127,16 @@ class Timer:
         strings.append(f"{name}: {timeData.summary}")
     summary = "\n".join(strings)
     return summary if summary else None
+
+
+def printResourceUsage() -> None:
+  """Prints resource usage information for calling process and its children"""
+  import resource
+  import psutil
+  usage = resource.getrusage(resource.RUSAGE_SELF)
+  process = psutil.Process(os.getpid())
+  print(f"User CPU time: {usage.ru_utime:.4g} sec")
+  print(f"System CPU time: {usage.ru_stime:.4g} sec")
+  print(f"Current resident set size of process: {process.memory_info().rss / 1024**2:.2f} MByte")
+  print(f"Max resident set size of process: {usage.ru_maxrss / 1024:.2f} MByte")
+  print(f"-------------------------------------------------------------------------------")

@@ -42,10 +42,7 @@ from workflow.AnalysisConfig import (
   DataConfig,
 )
 from workflow.PlottingUtilities import HistAxisBinning
-from workflow.RootUtilities import (
-  loadBasisFunctionsLibrary,
-  runOnlyOnce,
-)
+from workflow.RootUtilities import loadBasisFunctionsLibrary
 from workflow import Utilities
 
 
@@ -56,11 +53,11 @@ print = functools.partial(print, flush = True)
 def calculateAllMoments(
   cfg:                            AnalysisConfig,
   dataCfg:                        DataConfig,
-  timer:                          Utilities.Timer        = Utilities.Timer(),
+  timer:                          Utilities.Timer,
   forceIntegralMatrixCalculation: bool                   = True,  # if `True` integral matrices are recalculated even if pickled versions exist
   limitToDataEntryRange:          tuple[int, int] | None = None,  # for debugging: limit analysis to entry range [begin, end) of real-data data tree
   additionalCuts:                 Iterable[str]          = (),    # optional additional cuts to be applied to real and accepted phase-space data
-  additionalColumnDefs:           dict[str, str]         = {},    # additional columns to define
+  additionalColumnDefs:           dict[str, str] | None  = None,  # optional additional columns to define
 ) -> None:
   """Performs the moment analysis for the given configuration"""
   # setup MomentCalculators for all data samples and mass bins
@@ -86,7 +83,7 @@ def calculateAllMoments(
     dataPsAcc = dataCfg.loadData(AnalysisConfig.DataType.ACCEPTED_PHASE_SPACE, cfg.convertedTreeName, additionalCuts, additionalColumnDefs)
     if cfg.limitNmbPsAccEvents > 0 and dataPsAcc is not None:
       dataPsAcc = dataPsAcc.Range(cfg.limitNmbPsAccEvents)  #!Caution! Range() switches to single-threaded mode
-    dataPsGen = dataCfg.loadData(AnalysisConfig.DataType.GENERATED_PHASE_SPACE, cfg.convertedTreeName, additionalCuts, additionalColumnDefs)
+    dataPsGen = dataCfg.loadData(AnalysisConfig.DataType.GENERATED_PHASE_SPACE, cfg.convertedTreeName, (), additionalColumnDefs)
     for labelDataSample, dataSample in dataSamples.items():
       if dataSample is None:
         print(f"No real-data events for type '{labelDataSample}'. Skipping.")
@@ -236,7 +233,7 @@ def calculateAllMoments(
     raise ValueError(f"Unknown method {cfg.method}")
 
 
-CPP_CODE_IS_IN_EFFICIENCY_HOLES = """
+CPP_CODE_IS_IN_EFFICIENCY_HOLES = r"""
   bool
   isInEfficiencyHoles(
     const double cosTheta,
@@ -257,24 +254,14 @@ CPP_CODE_IS_IN_EFFICIENCY_HOLES = """
 """
 
 
-@runOnlyOnce
-def init() -> None:
-  """Loads libraries and initializes ROOT environment"""
-  loadBasisFunctionsLibrary()  # initializes OpenMP and loads `cpp/basisFunctions.C`
-  ROOT.gROOT.SetBatch(True)
-  ROOT.gInterpreter.Declare(CPP_CODE_IS_IN_EFFICIENCY_HOLES)
-
-
 def calculateMoments(
   cfg:                            AnalysisConfig,
-  additionalColumnDefs:           dict[str, str],
-  additionalCuts:                 Iterable[str],
-  forceIntegralMatrixCalculation: bool = True,
+  additionalColumnDefs:           dict[str, str],  # additional columns to define
+  additionalCuts:                 Iterable[str],   # optional additional cuts to be applied to real and accepted phase-space data
+  forceIntegralMatrixCalculation: bool = True,     # if `True` integral matrices are recalculated even if pickled versions exist
 ) -> None:
   """Performs moment analysis and writes the calculated moments to
   files to be read by the plotting function defined in `plotMoments.py`"""
-  init()
-
   print(f"Calculating moments for subsystem '{cfg.subsystem}':")
   for dataPeriod in cfg.dataPeriods:
     for tBinLabel in cfg.tBinLabels:
@@ -311,9 +298,14 @@ def calculateMoments(
               )
               timer.stop("Total execution time")
               print(timer.summary)
+              Utilities.printResourceUsage()
 
 
 if __name__ == "__main__":
+  loadBasisFunctionsLibrary()  # initializes OpenMP and loads `cpp/basisFunctions.C`
+  ROOT.gROOT.SetBatch(True)
+  ROOT.gInterpreter.Declare(CPP_CODE_IS_IN_EFFICIENCY_HOLES)
+
   # cfg = deepcopy(CFG_KEVIN)  # perform analysis of Kevin's polarizedK- K_S Delta++ data
   # cfg = deepcopy(CFG_UNPOLARIZED_ETAPETA)  # perform analysis of Will's unpolarized eta' eta data
   # cfg = deepcopy(CFG_POLARIZED_ETAPI0)  # perform analysis of Nizar's polarized eta pi0 data

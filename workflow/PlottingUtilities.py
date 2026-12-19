@@ -7,7 +7,6 @@ from collections.abc import (
   Mapping,
   Sequence,
 )
-import copy
 import ctypes
 from dataclasses import dataclass
 import functools
@@ -322,16 +321,16 @@ def plotComplexMatrix(
   pdfFileNamePrefix: str,  # name prefix for output files
   axisTitles:        tuple[str, str] = ("", ""),  # titles for x and y axes
   plotTitle:         str             = "",        # title for plot
-  zRangeAbs:         float           = 1.1,       # range for absolute value and for abs(real part)
-  zRangeImag:        float           = 0.075,     # range for abs(imag part)
+  zRangeAbs:         float | None    = 1.1,       # range for absolute value and for abs(real part)
+  zRangeImag:        float | None    = 0.075,     # range for abs(imag part)
   **kwargs:          Any,  # additional keyword arguments for plt.matshow()
 ) -> None:
   """Plots real and imaginary parts, absolute value and phase of given complex-valued matrix"""
   matricesToPlot = {
-    ("real", "Real Part",      ( -zRangeAbs,  +zRangeAbs)) : np.real    (complexMatrix),
-    ("imag", "Imag Part",      (-zRangeImag, +zRangeImag)) : np.imag    (complexMatrix),
-    ("abs",  "Absolute Value", (          0,   zRangeAbs)) : np.absolute(complexMatrix),
-    ("arg",  "Phase",          (       -180,        +180)) : np.angle   (complexMatrix, deg = True),  # [degree]
+    ("real", "Real Part",      ( -zRangeAbs if zRangeAbs  is not None else None,  +zRangeAbs if zRangeAbs  is not None else None)) : np.real    (complexMatrix),
+    ("imag", "Imag Part",      (-zRangeImag if zRangeImag is not None else None, +zRangeImag if zRangeImag is not None else None)) : np.imag    (complexMatrix),
+    ("abs",  "Absolute Value", (                                              0,   zRangeAbs if zRangeAbs  is not None else None)) : np.absolute(complexMatrix),
+    ("arg",  "Phase",          (                                           -180,                                            +180)) : np.angle   (complexMatrix, deg = True),  # [degree]
   }
   for (label, title, zRange), matrix in matricesToPlot.items():
     plotRealMatrix(matrix, f"{pdfFileNamePrefix}{label}.pdf",       axisTitles, plotTitle = plotTitle + title, zRange = zRange, **kwargs)
@@ -456,7 +455,7 @@ def drawHorizontalZeroLine(
     # zeroLine.DrawLine(xAxis.GetBinLowEdge(xAxis.GetFirst()), 0, xAxis.GetBinUpEdge(xAxis.GetLast()), 0)
 
 
-def plotMoments(
+def plotMoments1D(
   HVals:             Sequence[MomentValueAndTruth],  # moment values extracted from data with (optional) true values
   binning:           HistAxisBinning | None                                    = None,  # if not None data are plotted as function of binning variable
   normalizedMoments: bool                                                      = True,  # indicates whether moment values were normalized to H_0(0, 0)
@@ -605,8 +604,10 @@ def plotMoments(
     histPulls.SetLineWidth(2)
     #TODO indicate points that lie out of this range
     # see https://root-forum.cern.ch/t/histogram-drawing-options-e-do-not-clip-errorbars/41857
-    histPulls.SetMinimum(-3)
-    histPulls.SetMaximum(+3)
+    # histPulls.SetMinimum(-3)
+    # histPulls.SetMaximum(+3)
+    histPulls.SetMinimum(-4)
+    histPulls.SetMaximum(+4)
     # histPulls.SetMinimum(-7)
     # histPulls.SetMaximum(+7)
     canv = ROOT.TCanvas()
@@ -644,7 +645,7 @@ def plotMomentsInBin(
   forceYaxisRange:   tuple[float | None, float | None] = (None, None),    # allows to set minimum and/or maximum for y axis
   yAxisUnit:         str                               = "",    # optional unit for moment values
 ) -> list[dict[str, tuple[float, float] | tuple[None, None]]]:  # list index: moment index; dict key: "Re"/"Im" for real and imaginary parts of moments; dict values: chi2 value w.r.t. to given true values and corresponding n.d.f.
-  """Plots H_i extracted from data for each i separately; the H_i with the same i are plotted as a categorical axis and overlaid with the corresponding true values if given"""
+  """Plots H_i extracted from data for each i separately; for each i, the H_i are plotted as a categorical axis and overlaid with the corresponding true values if given"""
   if not HData:
     print(f"Warning: moment data are not valid. Cannot plot data:\n{HData}")
     return [{}] * HData.indices.momentIndexRange  # return empty list of chi2 values
@@ -659,7 +660,7 @@ def plotMomentsInBin(
         truthUncertIm = HTruth[qnIndex].uncertIm if HTruth else None,
       ) for qnIndex in HData.indices.qnIndices if qnIndex.momentIndex == momentIndex
     )
-    chi2Values[momentIndex] = plotMoments(
+    chi2Values[momentIndex] = plotMoments1D(
       HVals             = HVals,
       binning           = None,
       normalizedMoments = normalizedMoments,
@@ -676,7 +677,7 @@ def plotMomentsInBin(
   return chi2Values
 
 
-def plotMoments1D(
+def plotMomentsKinVar(
   momentResults:     MomentResultsKinematicBinning,  # moments extracted from data
   qnIndex:           QnMomentIndex,    # defines specific moment
   binning:           HistAxisBinning,  # binning to use for plot
@@ -696,6 +697,8 @@ def plotMoments1D(
   # filter out specific moment given by qnIndex
   HVals: list[MomentValueAndTruth] = []
   for binIndex, HPhys in enumerate(momentResults):
+    if momentResultsTrue is not None and momentResultsTrue[binIndex].binCenters != HPhys.binCenters:
+      print(f"Warning: bin centers for bin index {binIndex} do not match: ({HPhys.binCenters=}) != ({momentResultsTrue[binIndex].binCenters=})")
     HVals.append(
       MomentValueAndTruth(
         *HPhys[qnIndex],
@@ -705,7 +708,7 @@ def plotMoments1D(
         truthUncertIm = None if momentResultsTrue is None else momentResultsTrue[binIndex][qnIndex].uncertIm if qnIndex in momentResultsTrue[binIndex] else 0,
       )
     )
-  return plotMoments(
+  return plotMoments1D(
     HVals             = HVals,
     binning           = binning,
     normalizedMoments = normalizedMoments,
